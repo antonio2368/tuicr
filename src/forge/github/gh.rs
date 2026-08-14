@@ -1,6 +1,8 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{Result, TuicrError};
 use crate::forge::remote_comments::{RemoteReviewSummary, RemoteReviewThread};
@@ -557,6 +559,46 @@ where
             .as_deref()
             .and_then(|root| read_blob_with_repo(root, request.sha(), request.path.as_path()));
         Ok(local_content.map_or(0, |content| content.lines().count() as u32))
+    }
+
+    fn local_file_line_counts(
+        &self,
+        requests: Vec<ForgeFileLinesRequest>,
+    ) -> Result<Vec<Option<u32>>> {
+        let Some(root) = self.local_checkout.clone() else {
+            return Ok(vec![None; requests.len()]);
+        };
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        const MAX_LOCAL_EOF_WORKERS: usize = 8;
+        let worker_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(MAX_LOCAL_EOF_WORKERS)
+            .min(requests.len());
+        let next_request = AtomicUsize::new(0);
+        let counts = Mutex::new(vec![None; requests.len()]);
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let index = next_request.fetch_add(1, Ordering::Relaxed);
+                        let Some(request) = requests.get(index) else {
+                            break;
+                        };
+                        let count =
+                            read_blob_with_repo(&root, request.sha(), request.path.as_path())
+                                .map(|content| content.lines().count() as u32);
+                        counts.lock().expect("local EOF count lock poisoned")[index] = count;
+                    }
+                });
+            }
+        });
+
+        Ok(counts.into_inner().expect("local EOF count lock poisoned"))
     }
 
     fn create_review(

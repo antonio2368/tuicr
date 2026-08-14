@@ -507,6 +507,15 @@ pub trait ForgeBackend {
     fn file_line_count(&self, _request: ForgeFileLinesRequest) -> Result<u32> {
         Ok(0)
     }
+    /// Return local-only line counts for a batch of EOF-gap requests. The
+    /// result order matches `requests`; `None` means the blob is unavailable
+    /// locally. Implementations may perform the reads in parallel.
+    fn local_file_line_counts(
+        &self,
+        requests: Vec<ForgeFileLinesRequest>,
+    ) -> Result<Vec<Option<u32>>> {
+        Ok(vec![None; requests.len()])
+    }
     /// Fetch existing review discussions for a PR, including their resolved
     /// and outdated state. Implementations should return all threads in
     /// posted order; filtering by visibility happens in the App.

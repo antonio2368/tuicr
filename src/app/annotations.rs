@@ -41,12 +41,60 @@ impl App {
     /// Only enabled for diff sources where the worktree/index is the correct snapshot.
     pub(in crate::app) fn populate_file_line_count_cache(&mut self) {
         self.file_line_count_cache.clear();
-        if self.eof_gap_enabled() {
-            for file_idx in 0..self.diff_files.len() {
-                let file = &self.diff_files[file_idx];
-                if !file.hunks.is_empty() && file.status != FileStatus::Deleted {
-                    self.ensure_file_line_count_cached(file_idx);
+        if !self.eof_gap_enabled() {
+            return;
+        }
+
+        if let (DiffSource::PullRequest(pr), Some(backend)) =
+            (&self.diff_source, self.forge_backend.as_ref())
+            && backend.supports_local_eof_gaps()
+        {
+            let requests: Vec<_> = self
+                .diff_files
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| !file.hunks.is_empty() && file.status != FileStatus::Deleted)
+                .filter_map(|(file_idx, file)| {
+                    let side =
+                        crate::forge::traits::ForgeFileLinesRequest::side_for_status(file.status);
+                    crate::forge::traits::ForgeFileLinesRequest::path_for_side(
+                        side,
+                        file.old_path.as_ref(),
+                        file.new_path.as_ref(),
+                    )
+                    .map(|path| {
+                        (
+                            file_idx,
+                            crate::forge::traits::ForgeFileLinesRequest {
+                                repository: pr.key.repository.clone(),
+                                base_sha: pr.base_sha.clone(),
+                                head_sha: pr.key.head_sha.clone(),
+                                path,
+                                status: file.status,
+                                side,
+                                start_line: 0,
+                                end_line: 0,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            let request_indexes: Vec<_> = requests.iter().map(|(idx, _)| *idx).collect();
+            let request_values = requests.into_iter().map(|(_, request)| request).collect();
+            if let Ok(counts) = backend.local_file_line_counts(request_values) {
+                for (file_idx, count) in request_indexes.into_iter().zip(counts) {
+                    if let Some(count) = count {
+                        self.file_line_count_cache.insert(file_idx, count);
+                    }
                 }
+            }
+            return;
+        }
+
+        for file_idx in 0..self.diff_files.len() {
+            let file = &self.diff_files[file_idx];
+            if !file.hunks.is_empty() && file.status != FileStatus::Deleted {
+                self.ensure_file_line_count_cached(file_idx);
             }
         }
     }
