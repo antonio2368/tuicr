@@ -103,6 +103,33 @@ fn build_app_with_files(files: Vec<DiffFile>, total_lines: u32) -> App {
     .expect("failed to build test app")
 }
 
+#[test]
+fn should_not_fetch_remote_files_to_size_pr_eof_gaps() {
+    let file = make_file_with_hunks("test.rs", vec![make_hunk(5, 1)]);
+    let mut app = build_app_with_files(vec![file], 20);
+    app.diff_source = DiffSource::PullRequest(Box::new(PullRequestDiffSource {
+        key: crate::forge::traits::PrSessionKey::new(
+            crate::forge::traits::ForgeRepository::github("github.com", "owner", "repo"),
+            1,
+            "head",
+        ),
+        base_sha: "base".to_string(),
+        title: "PR".to_string(),
+        url: "https://github.com/owner/repo/pull/1".to_string(),
+        head_ref_name: "feature".to_string(),
+        base_ref_name: "main".to_string(),
+        state: "OPEN".to_string(),
+        closed: false,
+        merged: false,
+    }));
+    app.file_line_count_cache.clear();
+
+    app.populate_file_line_count_cache();
+
+    assert!(app.file_line_count_cache.is_empty());
+    assert!(!app.eof_gap_enabled());
+}
+
 fn make_file_with_hunks(path: &str, hunks: Vec<DiffHunk>) -> DiffFile {
     let content_hash = DiffFile::compute_content_hash(&hunks);
     DiffFile {

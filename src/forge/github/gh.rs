@@ -118,14 +118,39 @@ fn read_blob_with_repo(repo_root: &Path, sha: &str, path: &Path) -> Option<Strin
             .map(|s| OsStr::new(*s)),
     );
     if exists.is_err() {
+        tracing::info!(
+            checkout = %repo_root.display(),
+            sha,
+            path = %path.display(),
+            "local PR blob unavailable"
+        );
         return None;
     }
-    run_command_output(
+    match run_command_output(
         "git",
         Some(repo_root),
         ["show", spec.as_str()].iter().map(|s| OsStr::new(*s)),
-    )
-    .ok()
+    ) {
+        Ok(content) => {
+            tracing::info!(
+                checkout = %repo_root.display(),
+                sha,
+                path = %path.display(),
+                bytes = content.len(),
+                "read PR blob from local checkout"
+            );
+            Some(content)
+        }
+        Err(_) => {
+            tracing::info!(
+                checkout = %repo_root.display(),
+                sha,
+                path = %path.display(),
+                "failed to read local PR blob"
+            );
+            None
+        }
+    }
 }
 
 /// Return `Some(diff)` when both `start_sha` and `end_sha` are present in
@@ -331,6 +356,10 @@ where
         self.local_checkout.clone()
     }
 
+    fn supports_local_eof_gaps(&self) -> bool {
+        self.local_checkout.is_some()
+    }
+
     fn list_pull_request_commits(&self, pr: &PullRequestDetails) -> Result<Vec<PullRequestCommit>> {
         // GitHub paginates `pulls/<num>/commits` at 250 commits per page (max
         // per_page=100; PRs are capped at 250 commits via the API). Paginate
@@ -484,6 +513,11 @@ where
         let content = if let Some(content) = local_content {
             content
         } else {
+            tracing::info!(
+                sha = request.sha(),
+                path = %request.path.display(),
+                "fetching PR blob from GitHub"
+            );
             self.fetch_file_via_api(&request)?
         };
 
@@ -494,17 +528,35 @@ where
         ))
     }
 
+    fn fetch_local_file_lines(
+        &self,
+        request: ForgeFileLinesRequest,
+    ) -> Result<Option<Vec<DiffLine>>> {
+        if request.start_line == 0 || request.start_line > request.end_line {
+            return Ok(Some(Vec::new()));
+        }
+        let Some(root) = self.local_checkout.as_deref() else {
+            return Ok(None);
+        };
+        let Some(content) = read_blob_with_repo(root, request.sha(), request.path.as_path()) else {
+            return Ok(None);
+        };
+        Ok(Some(slice_context_lines(
+            &content,
+            request.start_line,
+            request.end_line,
+        )))
+    }
+
     fn file_line_count(&self, request: ForgeFileLinesRequest) -> Result<u32> {
+        // EOF gaps are sized while the TUI rebuilds its annotations. Never
+        // turn a missing local blob into a synchronous GitHub request here:
+        // without a local blob the EOF gap is simply unavailable.
         let local_content = self
             .local_checkout
             .as_deref()
             .and_then(|root| read_blob_with_repo(root, request.sha(), request.path.as_path()));
-        let content = if let Some(content) = local_content {
-            content
-        } else {
-            self.fetch_file_via_api(&request)?
-        };
-        Ok(content.lines().count() as u32)
+        Ok(local_content.map_or(0, |content| content.lines().count() as u32))
     }
 
     fn create_review(

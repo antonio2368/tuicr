@@ -242,6 +242,7 @@ impl App {
         let old_path = file.old_path.clone();
         let new_path = file.new_path.clone();
         let file_status = file.status;
+        let is_eof_gap = gap_id.hunk_idx == file.hunks.len();
 
         let top_len = self.expanded_top.get(&gap_id).map_or(0, |v| v.len()) as u32;
         let bot_len = self.expanded_bottom.get(&gap_id).map_or(0, |v| v.len()) as u32;
@@ -270,13 +271,26 @@ impl App {
         };
 
         let fetch = |start: u32, end: u32| -> Result<Vec<DiffLine>> {
-            let mut lines = self.context_provider().fetch_context_lines(
-                old_path.as_ref(),
-                new_path.as_ref(),
-                file_status,
-                start,
-                end,
-            )?;
+            let provider = self.context_provider();
+            let mut lines = if is_eof_gap {
+                provider
+                    .fetch_local_context_lines(
+                        old_path.as_ref(),
+                        new_path.as_ref(),
+                        file_status,
+                        start,
+                        end,
+                    )?
+                    .unwrap_or_default()
+            } else {
+                provider.fetch_context_lines(
+                    old_path.as_ref(),
+                    new_path.as_ref(),
+                    file_status,
+                    start,
+                    end,
+                )?
+            };
             for line in &mut lines {
                 if let Some(n) = line.new_lineno {
                     line.old_lineno = Some((n as i64 - delta) as u32);
@@ -381,8 +395,11 @@ impl App {
                 | DiffSource::StagedAndUnstaged
                 | DiffSource::StagedUnstagedAndCommits(_)
                 | DiffSource::CommitRange(_)
-                | DiffSource::PullRequest(_)
-        )
+        ) || matches!(self.diff_source, DiffSource::PullRequest(_))
+            && self
+                .forge_backend
+                .as_deref()
+                .is_some_and(|backend| backend.supports_local_eof_gaps())
     }
 
     /// What the cursor is on in a gap region

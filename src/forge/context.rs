@@ -33,6 +33,19 @@ pub trait ContextProvider {
         end_line: u32,
     ) -> Result<Vec<DiffLine>>;
 
+    /// Fetch context only from a local source. `None` indicates that the
+    /// requested revision is unavailable locally.
+    fn fetch_local_context_lines(
+        &self,
+        _old_path: Option<&PathBuf>,
+        _new_path: Option<&PathBuf>,
+        _file_status: FileStatus,
+        _start_line: u32,
+        _end_line: u32,
+    ) -> Result<Option<Vec<DiffLine>>> {
+        Ok(None)
+    }
+
     /// Return the total number of lines in the file at the revision used by
     /// this provider. Returns `Ok(0)` when the file cannot be found.
     fn file_line_count(
@@ -73,6 +86,18 @@ impl ContextProvider for VcsContextProvider<'_> {
             start_line,
             end_line,
         )
+    }
+
+    fn fetch_local_context_lines(
+        &self,
+        old_path: Option<&PathBuf>,
+        new_path: Option<&PathBuf>,
+        file_status: FileStatus,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<Option<Vec<DiffLine>>> {
+        self.fetch_context_lines(old_path, new_path, file_status, start_line, end_line)
+            .map(Some)
     }
 
     fn file_line_count(
@@ -141,6 +166,31 @@ impl ContextProvider for ForgeContextProvider<'_> {
             end_line,
         };
         self.forge.fetch_file_lines(request)
+    }
+
+    fn fetch_local_context_lines(
+        &self,
+        old_path: Option<&PathBuf>,
+        new_path: Option<&PathBuf>,
+        file_status: FileStatus,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<Option<Vec<DiffLine>>> {
+        let side = ForgeFileLinesRequest::side_for_status(file_status);
+        let Some(path) = ForgeFileLinesRequest::path_for_side(side, old_path, new_path) else {
+            return Ok(Some(Vec::new()));
+        };
+        let request = ForgeFileLinesRequest {
+            repository: self.repository.clone(),
+            base_sha: self.base_sha.clone(),
+            head_sha: self.head_sha.clone(),
+            path,
+            status: file_status,
+            side,
+            start_line,
+            end_line,
+        };
+        self.forge.fetch_local_file_lines(request)
     }
 
     fn file_line_count(
@@ -262,6 +312,23 @@ mod tests {
         assert_eq!(seen[0].side, ForgeFileSide::Head);
         assert_eq!(seen[0].sha(), "headsha");
         assert_eq!(seen[0].path, PathBuf::from("src/lib.rs"));
+    }
+
+    #[test]
+    fn should_not_use_remote_context_when_local_context_is_unavailable() {
+        let forge = CapturingForge {
+            seen: RefCell::new(Vec::new()),
+            response: vec![make_line("remote")],
+        };
+        let provider = ForgeContextProvider::for_pr(&forge, &key(), "basesha");
+        let new_path = PathBuf::from("src/lib.rs");
+
+        let lines = provider
+            .fetch_local_context_lines(None, Some(&new_path), FileStatus::Modified, 1, 1)
+            .unwrap();
+
+        assert!(lines.is_none());
+        assert!(forge.seen.borrow().is_empty());
     }
 
     #[test]

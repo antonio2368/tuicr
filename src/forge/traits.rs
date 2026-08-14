@@ -492,6 +492,15 @@ pub trait ForgeBackend {
     /// Implementations may optimize by reading from a local checkout when
     /// available; the trait does not require that path.
     fn fetch_file_lines(&self, request: ForgeFileLinesRequest) -> Result<Vec<DiffLine>>;
+    /// Fetch context only when it is available in a local checkout. This is
+    /// used for EOF gaps, which must not initiate a network request while the
+    /// TUI is handling input. `None` means that no local blob is available.
+    fn fetch_local_file_lines(
+        &self,
+        _request: ForgeFileLinesRequest,
+    ) -> Result<Option<Vec<DiffLine>>> {
+        Ok(None)
+    }
     /// Return the total number of lines in a file at the revision described by
     /// `request`. The `start_line` and `end_line` fields of the request are
     /// ignored. Default returns `Ok(0)`; real forge backends override this.
@@ -541,6 +550,13 @@ pub trait ForgeBackend {
     /// this path as the source of truth for PR contents.
     fn local_checkout_path(&self) -> Option<PathBuf> {
         None
+    }
+
+    /// Whether EOF gaps may read file sizes only from the local checkout.
+    /// Backends must return `false` unless `file_line_count` avoids a remote
+    /// fallback when a local blob is unavailable.
+    fn supports_local_eof_gaps(&self) -> bool {
+        false
     }
 
     /// Create a review on the PR. The payload-building details (event field

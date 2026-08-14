@@ -880,6 +880,12 @@ impl App {
         let local_checkout_for_target = local_repo_root
             .as_deref()
             .and_then(|root| crate::forge::local_checkout_for_repo(root, &target_repo));
+        tracing::info!(
+            target_repository = %target_repo.slug(),
+            current_directory = ?local_repo_root,
+            local_checkout = ?local_checkout_for_target,
+            "resolved local checkout for pull request"
+        );
 
         let backend = create_forge_backend(
             &target_repo,
