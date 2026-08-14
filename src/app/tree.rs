@@ -112,11 +112,19 @@ impl App {
     /// concatenation. Annotations, navigation, and export work the same
     /// way on the rendered subset.
     pub fn toggle_single_file_view(&mut self) {
+        // The PR description and review overview live before every file in
+        // both layouts. Preserve that intentional position instead of
+        // snapping to the current file when entering single-file view.
+        let keep_overview = self.is_cursor_in_overview();
         self.is_single_file_view = !self.is_single_file_view;
         // `calculate_file_scroll_offset` changes meaning across modes
         // (single-file stops at review-comments header, all-files
         // accumulates), so re-snap the viewport to the current file.
-        let start = self.calculate_file_scroll_offset(self.diff_state.current_file_idx);
+        let start = if keep_overview {
+            0
+        } else {
+            self.calculate_file_scroll_offset(self.diff_state.current_file_idx)
+        };
         self.diff_state.scroll_offset = start;
         self.diff_state.cursor_line = start;
         let status = if self.is_single_file_view {

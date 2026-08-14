@@ -166,6 +166,19 @@ fn should_start_overview_at_top_of_main_view() {
 }
 
 #[test]
+fn should_keep_pr_description_selected_when_enabling_single_file_view() {
+    let mut app = build_pr_app();
+    assert!(crate::ui::pr_info_panel::is_cursor_in_pr_info(&app));
+
+    app.toggle_single_file_view();
+
+    assert!(app.is_single_file_view);
+    assert_eq!(app.diff_state.cursor_line, 0);
+    assert_eq!(app.diff_state.scroll_offset, 0);
+    assert!(crate::ui::pr_info_panel::is_cursor_in_pr_info(&app));
+}
+
+#[test]
 fn should_walk_from_overview_to_first_file_with_next_file() {
     let mut app = build_pr_app();
     app.diff_state.cursor_line = 0;
