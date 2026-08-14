@@ -411,17 +411,12 @@ pub fn pr_commit_to_commit_info(commit: &crate::forge::traits::PullRequestCommit
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SinceLastReviewSelection {
-    range: Option<(usize, usize)>,
-    reviewed_index: usize,
-    message: String,
-}
-
-fn commits_since_last_review_selection(
+/// Find the index, in newest-first order, of the commit covered by the
+/// viewer's latest submitted review that still belongs to this PR.
+fn last_reviewed_pr_commit_index(
     commits_newest_first: &[crate::forge::traits::PullRequestCommit],
     review_metadata: &crate::forge::traits::PullRequestReviewMetadata,
-) -> Option<SinceLastReviewSelection> {
+) -> Option<usize> {
     let viewer = review_metadata.viewer_login.as_deref()?;
     let last_review = review_metadata
         .reviews
@@ -440,21 +435,7 @@ fn commits_since_last_review_selection(
         .iter()
         .position(|commit| commit.oid == reviewed_commit)?;
 
-    if reviewed_index == 0 {
-        return Some(SinceLastReviewSelection {
-            range: None,
-            reviewed_index,
-            message: "No commits since your last review".to_string(),
-        });
-    }
-
-    let count = reviewed_index;
-    let noun = if count == 1 { "commit" } else { "commits" };
-    Some(SinceLastReviewSelection {
-        range: Some((0, reviewed_index - 1)),
-        reviewed_index,
-        message: format!("Showing {count} {noun} since your last review — press Enter to see all"),
-    })
+    Some(reviewed_index)
 }
 
 pub fn annotation_file_idx(annotation: &AnnotatedLine) -> Option<usize> {

@@ -87,11 +87,11 @@ tuicr update 0.18.0         # Install a known-good version
 ```
 
 Inside tuicr, navigate with `j`/`k`, press `c` to comment, then `y` to copy the review or
-`:submit` to push it to GitHub, GitLab, or Bitbucket. When reopening a pull request you've reviewed
-before, tuicr preselects commits newer than your latest submitted review when that metadata is
-available; commits already covered by that review are marked with `✓` in the inline selector.
-(Bitbucket does not record which commit an approval covered, so that preselection does not apply
-there.)
+`:submit` to push it to GitHub, GitLab, or Bitbucket. By default, pull requests open with all commits selected.
+Use `:commits since-review` to select commits newer than your latest submitted review when that
+metadata is available; commits already covered by that review are marked with `✓` in the inline
+selector. (Bitbucket does not record which commit an approval covered, so it cannot derive that
+scope.)
 Auto-detects git, jj, or mercurial.
 
 ## How it compares

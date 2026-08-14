@@ -123,9 +123,10 @@ where GitHub would show a handle (`@example-user`). Identity comparisons — "is
 awaiting my review", "have I already reviewed this" — use account UUIDs
 internally.
 
-**Commits since your last review is approximate.** Bitbucket does not record
-which commit an approval was against, so tuicr cannot scope the diff to "what
-changed since I approved". The commit selector still works for manual ranges.
+**Commits since your last review is unavailable.** Bitbucket does not record
+which commit an approval was against, so `:commits since-review` cannot scope
+the diff to "what changed since I approved". The commit selector still works
+for manual ranges.
 
 **Comment bodies appear in the process list.** `bkt api` has no way to read a
 request body from stdin — `-d -` is parsed as literal JSON, not a stdin

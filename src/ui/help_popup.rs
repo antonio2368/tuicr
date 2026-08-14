@@ -774,6 +774,20 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                "  :commits all",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  Review every commit in the open PR"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  :commits since-review",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  Review commits newer than your latest submitted PR review"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "  :prs      ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),

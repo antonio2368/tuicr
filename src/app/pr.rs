@@ -67,7 +67,7 @@ impl App {
         // match the local-mode UX. We mirror `commit_list` and
         // `review_commits` into shared App state so the existing
         // inline_commit_selector renderer Just Works.
-        let since_last_review_message = self.apply_pr_commit_selector(commits, review_metadata);
+        self.apply_pr_commit_selector(commits, review_metadata);
 
         // Ensure session has all files registered after the swap. A strict
         // selector range is a filtered view, not a new review scope.
@@ -81,8 +81,6 @@ impl App {
 
         if let Some(reason) = read_only_reason {
             self.set_warning(format!("This PR is {reason} — review is read-only"));
-        } else if let Some(message) = since_last_review_message {
-            self.set_message(message);
         }
 
         // If the restored selection is a strict subset, fire an initial

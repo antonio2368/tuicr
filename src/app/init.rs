@@ -946,8 +946,7 @@ impl App {
         app.canonical_resolved = true;
         app.current_pr_head = Some(details_for_threads.head_sha.clone());
         app.commit_selection_start = commit_selection;
-        let since_last_review_message =
-            app.apply_pr_commit_selector(commits_for_selector, review_metadata);
+        app.apply_pr_commit_selector(commits_for_selector, review_metadata);
         if matches!(&app.diff_source, DiffSource::PullRequest(_))
             && let Some(range) = app.commit_selection_range
             && !app.pr_commits.is_empty()
@@ -960,8 +959,6 @@ impl App {
         {
             let reason = pr.read_only_reason().unwrap_or("read only");
             app.set_warning(format!("This PR is {reason} — review is read-only"));
-        } else if let Some(message) = since_last_review_message {
-            app.set_message(message);
         }
         // Spawn thread-fetch on startup; the main event loop will drain
         // the receiver via `poll_pr_threads_events` once it begins.

@@ -62,6 +62,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["diff"], CommandKind::Diff),
     CommandSpec::new(&["focus", "f"], CommandKind::Focus),
     CommandSpec::new(&["stage"], CommandKind::Stage),
+    CommandSpec::new(&["commits all"], CommandKind::CommitScopeAll),
+    CommandSpec::new(
+        &["commits since-review"],
+        CommandKind::CommitScopeSinceLastReview,
+    ),
     CommandSpec::new(
         &["commits", "targets"],
         CommandKind::Targets(TargetTab::Local),
@@ -138,6 +143,8 @@ enum CommandKind {
     Diff,
     Focus,
     Stage,
+    CommitScopeAll,
+    CommitScopeSinceLastReview,
     Targets(TargetTab),
     SubmitPicker,
     Submit(SubmitEvent),
@@ -891,6 +898,14 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
             app.stage_reviewed_files();
             CommandAfterDispatch::ExitCommandMode
         }
+        CommandKind::CommitScopeAll => {
+            select_pr_commit_scope(app, PrCommitScope::All);
+            CommandAfterDispatch::ExitCommandMode
+        }
+        CommandKind::CommitScopeSinceLastReview => {
+            select_pr_commit_scope(app, PrCommitScope::SinceLastReview);
+            CommandAfterDispatch::ExitCommandMode
+        }
         CommandKind::Targets(tab) => {
             let result = app.enter_target_selector(tab);
             match (tab, result) {
@@ -920,6 +935,74 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
             CommandAfterDispatch::ExitCommandMode
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrCommitScope {
+    All,
+    SinceLastReview,
+}
+
+/// Select a PR commit scope and reload the diff when it changed.
+///
+/// The reviewed-commit index is populated from forge review metadata while
+/// opening or reloading a PR. It is intentionally only meaningful in PR mode:
+/// local ranges are selected through the existing `:commits` target selector.
+fn select_pr_commit_scope(app: &mut App, scope: PrCommitScope) {
+    if !matches!(app.diff_source, app::DiffSource::PullRequest(_)) {
+        app.set_warning("This command only applies in PR mode");
+        return;
+    }
+
+    let total = app.pr_commits.len();
+    if total == 0 {
+        app.set_warning("PR commit metadata is unavailable");
+        return;
+    }
+
+    let (range, message) = match scope {
+        PrCommitScope::All => (
+            (0, total - 1),
+            format!(
+                "Showing all {total} {}",
+                if total == 1 { "commit" } else { "commits" }
+            ),
+        ),
+        PrCommitScope::SinceLastReview => {
+            let Some(reviewed_index) = app.pr_last_reviewed_commit_index else {
+                app.set_warning("No applicable submitted review was found");
+                return;
+            };
+            if reviewed_index == 0 {
+                app.set_message("No commits since your last review");
+                return;
+            }
+            if reviewed_index >= total {
+                app.set_warning("The reviewed commit is no longer in this PR");
+                return;
+            }
+
+            let count = reviewed_index;
+            let noun = if count == 1 { "commit" } else { "commits" };
+            (
+                (0, reviewed_index - 1),
+                format!("Showing {count} {noun} since your last review"),
+            )
+        }
+    };
+
+    if app.commit_selection_range != Some(range) {
+        app.commit_selection_range = Some(range);
+        if let Err(e) = app.reload_inline_selection_for_source() {
+            app.set_error(format!("Failed to load diff: {e}"));
+            return;
+        }
+    } else {
+        // The range may have come from a persisted session. An explicit scope
+        // command is still a user choice, so retain it even when already active.
+        app.persist_pr_commit_selection_range();
+    }
+    app.set_message(message);
 }
 
 fn reload_review(app: &mut App) {
@@ -1746,6 +1829,22 @@ mod command_tests {
         assert_eq!(
             command_spec_for("copy-url").map(|spec| spec.kind),
             Some(CommandKind::CopyUrl)
+        );
+    }
+
+    #[test]
+    fn parses_pr_commit_scope_commands_without_changing_commits_alias() {
+        assert_eq!(
+            command_spec_for("commits all").map(|spec| spec.kind),
+            Some(CommandKind::CommitScopeAll)
+        );
+        assert_eq!(
+            command_spec_for("commits since-review").map(|spec| spec.kind),
+            Some(CommandKind::CommitScopeSinceLastReview)
+        );
+        assert_eq!(
+            command_spec_for("commits").map(|spec| spec.kind),
+            Some(CommandKind::Targets(crate::app::TargetTab::Local))
         );
     }
 }

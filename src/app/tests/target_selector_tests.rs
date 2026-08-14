@@ -599,7 +599,7 @@ fn review_metadata(reviews: Vec<PullRequestReviewRecord>) -> PullRequestReviewMe
 }
 
 #[test]
-fn should_select_commits_since_viewers_last_review() {
+fn should_find_viewers_last_reviewed_commit() {
     let commits = vec![
         sample_pr_commit("c3", "third"),
         sample_pr_commit("c2", "second"),
@@ -611,18 +611,11 @@ fn should_select_commits_since_viewers_last_review() {
         review_record("ronen-hoffer", "c2", "2026-06-03T10:00:00Z"),
     ]);
 
-    let selection = commits_since_last_review_selection(&commits, &metadata).unwrap();
-
-    assert_eq!(selection.range, Some((0, 0)));
-    assert_eq!(selection.reviewed_index, 1);
-    assert_eq!(
-        selection.message,
-        "Showing 1 commit since your last review — press Enter to see all"
-    );
+    assert_eq!(last_reviewed_pr_commit_index(&commits, &metadata), Some(1));
 }
 
 #[test]
-fn should_report_no_new_commits_when_viewers_last_review_is_at_head() {
+fn should_find_viewers_last_reviewed_commit_at_head() {
     let commits = vec![
         sample_pr_commit("c3", "third"),
         sample_pr_commit("c2", "second"),
@@ -633,15 +626,11 @@ fn should_report_no_new_commits_when_viewers_last_review_is_at_head() {
         "2026-06-03T10:00:00Z",
     )]);
 
-    let selection = commits_since_last_review_selection(&commits, &metadata).unwrap();
-
-    assert_eq!(selection.range, None);
-    assert_eq!(selection.reviewed_index, 0);
-    assert_eq!(selection.message, "No commits since your last review");
+    assert_eq!(last_reviewed_pr_commit_index(&commits, &metadata), Some(0));
 }
 
 #[test]
-fn should_skip_since_last_review_selection_when_commit_is_missing() {
+fn should_skip_last_reviewed_commit_when_commit_is_missing() {
     let commits = vec![sample_pr_commit("c3", "third")];
     let metadata = review_metadata(vec![review_record(
         "ronen-hoffer",
@@ -649,11 +638,11 @@ fn should_skip_since_last_review_selection_when_commit_is_missing() {
         "2026-06-03T10:00:00Z",
     )]);
 
-    assert!(commits_since_last_review_selection(&commits, &metadata).is_none());
+    assert!(last_reviewed_pr_commit_index(&commits, &metadata).is_none());
 }
 
 #[test]
-fn should_preserve_persisted_commit_range_over_since_last_review_default() {
+fn should_restore_persisted_commit_range_and_record_last_reviewed_commit() {
     let mut app = build_app();
     app.session.commit_selection_range = Some((1, 1));
     let commits = vec![
@@ -667,11 +656,10 @@ fn should_preserve_persisted_commit_range_over_since_last_review_default() {
         "2026-06-03T10:00:00Z",
     )]);
 
-    let message = app.apply_pr_commit_selector(commits, metadata);
+    app.apply_pr_commit_selector(commits, metadata);
 
     assert_eq!(app.commit_selection_range, Some((1, 1)));
     assert_eq!(app.pr_last_reviewed_commit_index, Some(1));
-    assert!(message.is_none());
     assert_eq!(app.focused_panel, FocusedPanel::Diff);
 }
 
@@ -780,6 +768,53 @@ fn should_populate_inline_selector_when_pr_has_multiple_commits() {
     assert_eq!(app.review_commits.len(), 3);
     // and — default selection covers all commits.
     assert_eq!(app.commit_selection_range, Some((0, 2)));
+}
+
+#[test]
+fn should_switch_pr_commit_scope_with_commands() {
+    use crate::handler::handle_command_action;
+    use crate::input::Action;
+
+    let _reviews = TestReviewsDir::new();
+    let mut app = build_app();
+    app.forge_repository = Some(ForgeRepository::github("github.com", "agavra", "tuicr"));
+    app.pr_tab = PullRequestsTab::new(app.forge_repository.clone());
+    app.pr_tab.start_initial_load();
+    let summary = sample_pr(42, "commit-scopes");
+    app.pr_tab
+        .apply_initial_load(Ok((vec![summary.clone()], false)));
+    let mut backend = FakeForgeBackend::open_pr_details(
+        test_pr_details(42, "commit-scopes"),
+        crate::forge::github::gh::tests_fixture::SIMPLE_PATCH.to_string(),
+    );
+    backend.commits = vec![
+        sample_pr_commit("first111", "first"),
+        sample_pr_commit("second22", "second"),
+        sample_pr_commit("third333", "third"),
+    ];
+    backend.review_metadata = review_metadata(vec![review_record(
+        "ronen-hoffer",
+        "second22",
+        "2026-06-03T10:00:00Z",
+    )]);
+    app.open_pr_with_backend(&summary, Box::new(backend), None)
+        .unwrap();
+    assert_eq!(app.commit_selection_range, Some((0, 2)));
+
+    // `:commits all` restores the cumulative range and records that choice.
+    app.input_mode = InputMode::Command;
+    app.command_buffer = "commits all".to_string();
+    handle_command_action(&mut app, Action::SubmitInput);
+    assert_eq!(app.commit_selection_range, Some((0, 2)));
+    assert_eq!(app.session.commit_selection_range, None);
+
+    // `:commits since-review` derives the range from the fetched review SHA
+    // and persists the strict selection for this PR head.
+    app.input_mode = InputMode::Command;
+    app.command_buffer = "commits since-review".to_string();
+    handle_command_action(&mut app, Action::SubmitInput);
+    assert_eq!(app.commit_selection_range, Some((0, 0)));
+    assert_eq!(app.session.commit_selection_range, Some((0, 0)));
 }
 
 #[test]

@@ -178,6 +178,8 @@ In command mode,
 | `:diff` | Toggle diff view (unified / side-by-side) |
 | `:vim` / `:novim` (`:set vim` / `:set novim`) | Enable/toggle/disable vim modal editing in the comment box (overrides `comment_vim`) |
 | `:commits` | Select commits to review |
+| `:commits all` | Select every commit in the open PR |
+| `:commits since-review` | Select commits newer than your latest submitted PR review |
 | `:submit` | Open submit picker (Comment / Approve / Request changes / Draft) |
 | `:submit comment` | Submit a Comment review |
 | `:submit approve` | Submit an Approve review |
@@ -220,10 +222,10 @@ In command mode,
 ## Inline commit selector
 
 Shown at the top of the diff when reviewing multiple commits. Focus it with `<leader>k` or `Tab`.
-When opening a GitHub PR or GitLab MR you have reviewed before, tuicr may preselect only commits
-newer than your latest submitted review; commits already covered by that review are marked with
-`✓`. Use `Space` / `Enter` here to expand or adjust the range. Bitbucket does not record which
-commit an approval covered, so no commits are preselected there.
+By default, PRs open with all commits selected. Use `:commits since-review` to select commits newer than your
+latest submitted review; commits already covered by that review are marked with `✓`. Bitbucket does
+not record which commit an approval covered, so it cannot derive that scope. Use `Space` / `Enter`
+here to adjust the range manually.
 
 | Key | Action |
 |-----|--------|
