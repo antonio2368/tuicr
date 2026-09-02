@@ -119,6 +119,7 @@ pub fn format_comment_input_lines(
     is_editing: bool,
     width: usize,
     vim_mode: Option<(&str, bool)>,
+    supports_keyboard_enhancement: bool,
 ) -> (Vec<Line<'static>>, CommentCursorInfo) {
     let type_style = styles::comment_type_style(theme, comment_type.color);
     let border_style = styles::comment_border_style(theme, comment_type.color);
@@ -133,7 +134,11 @@ pub fn format_comment_input_lines(
         None => String::new(),
     };
 
-    let newline_hint = "Shift-Enter"; // requires extended-keys on in tmux; Alt-Enter also works
+    let newline_hint = if supports_keyboard_enhancement {
+        "Shift-Enter"
+    } else {
+        "Alt-Enter"
+    };
 
     // "    │  " is the per-line content prefix; everything past that is content.
     // Subtract two extra: one so ratatui never wraps an exact-fit line, and
@@ -196,10 +201,7 @@ pub fn format_comment_input_lines(
         let buffer_lines: Vec<&str> = buffer.split('\n').collect();
         // Markdown-highlight the in-progress text; colors come from the active
         // syntect theme (same engine/theme as diff code highlighting).
-        let owned_lines: Vec<String> = buffer_lines.iter().map(|s| s.to_string()).collect();
-        let highlighted = theme
-            .syntax_highlighter()
-            .highlight_markdown_lines(&owned_lines);
+        let highlighted = theme.syntax_highlighter().highlight_markdown_body(buffer);
         let mut byte_offset = 0;
         // Tracks how many visual lines have been pushed so far (not counting the header).
         let mut total_visual_lines: usize = 0;
@@ -447,10 +449,9 @@ fn markdown_body_lines(
     border_style: Style,
 ) -> Vec<Line<'static>> {
     let lines: Vec<&str> = content.split('\n').collect();
-    let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    // Highlight all lines together so multi-line constructs (e.g. fenced code)
+    // Highlight the body as a whole so multi-line constructs (e.g. fenced code)
     // carry state across lines.
-    let highlighted = theme.syntax_highlighter().highlight_markdown_lines(&owned);
+    let highlighted = theme.syntax_highlighter().highlight_markdown_body(content);
 
     let mut out = Vec::new();
     for (idx, text) in lines.iter().enumerate() {
@@ -588,6 +589,55 @@ mod tests {
         Theme::default()
     }
 
+    /// The renderer replaces off-screen comment boxes with exactly
+    /// `App::comment_display_lines` blank rows, and the annotation builder sizes
+    /// every comment the same way. If that count ever drifted from what
+    /// `format_comment_lines` actually emits, the document would desync — the
+    /// cursor would land on the wrong row and culled boxes would leave the wrong
+    /// number of gaps. Pin the two together.
+    #[test]
+    fn comment_display_lines_matches_rendered_box_height() {
+        let theme = test_theme();
+        let bodies = [
+            "",
+            "single line",
+            "first\nsecond\nthird",
+            "trailing newline\n",
+            "\n\nleading blanks",
+            &"x".repeat(300),
+            &"日本語のテキストです ".repeat(20),
+            "`code` **bold** and a very long tail that will need to wrap at least once or twice",
+        ];
+        // Viewport widths, including degenerate ones narrower than the box chrome.
+        for viewport_width in [9usize, 12, 40, 80, 120] {
+            for body in bodies {
+                let comment = crate::model::Comment::new(
+                    body.to_string(),
+                    crate::model::CommentType::from_id("note"),
+                    None,
+                );
+                let rendered = format_comment_lines(
+                    &theme,
+                    CommentTypePresentation {
+                        label: "NOTE".to_string(),
+                        color: Color::Blue,
+                    },
+                    &comment.content,
+                    None,
+                    // What every call site passes: the viewport minus the
+                    // cursor-indicator column.
+                    viewport_width.saturating_sub(1),
+                    None,
+                );
+                assert_eq!(
+                    App::comment_display_lines(&comment, viewport_width),
+                    rendered.len(),
+                    "width={viewport_width} body={body:?}"
+                );
+            }
+        }
+    }
+
     // -- wrap_segments tests --
 
     #[test]
@@ -706,6 +756,7 @@ mod tests {
             false,
             80,
             None,
+            true,
         );
 
         // then
@@ -734,6 +785,7 @@ mod tests {
             false,
             80,
             None,
+            true,
         );
 
         // then
@@ -761,6 +813,7 @@ mod tests {
             false,
             80,
             None,
+            true,
         );
 
         // then
@@ -789,6 +842,7 @@ mod tests {
             false,
             80,
             None,
+            true,
         );
 
         // then
@@ -816,6 +870,7 @@ mod tests {
             false,
             80,
             None,
+            true,
         );
 
         // then
@@ -844,12 +899,65 @@ mod tests {
             false,
             80,
             None,
+            true,
         );
 
         // then
         assert_eq!(cursor_info.line_offset, 1);
         // "a" = 1 display width, "좋" = 2 display width, total = 3
         assert_eq!(cursor_info.column, 7 + 3);
+    }
+
+    #[test]
+    fn should_show_shift_enter_hint_when_keyboard_enhancement_supported() {
+        let theme = test_theme();
+        let (lines, _) = format_comment_input_lines(
+            &theme,
+            CommentTypePresentation {
+                label: "NOTE".to_string(),
+                color: Color::Blue,
+            },
+            "",
+            0,
+            None,
+            false,
+            80,
+            None,
+            true,
+        );
+        let header = lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(header.contains("Shift-Enter:newline"));
+        assert!(!header.contains("Alt-Enter:newline"));
+    }
+
+    #[test]
+    fn should_show_alt_enter_hint_when_keyboard_enhancement_not_supported() {
+        let theme = test_theme();
+        let (lines, _) = format_comment_input_lines(
+            &theme,
+            CommentTypePresentation {
+                label: "NOTE".to_string(),
+                color: Color::Blue,
+            },
+            "",
+            0,
+            None,
+            false,
+            80,
+            None,
+            false,
+        );
+        let header = lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(header.contains("Alt-Enter:newline"));
+        assert!(!header.contains("Shift-Enter:newline"));
     }
 
     // -- markdown highlighting tests --
@@ -887,6 +995,7 @@ mod tests {
             false,
             80,
             None,
+            true,
         )
         .0
     }

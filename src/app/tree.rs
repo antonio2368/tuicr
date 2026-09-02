@@ -117,6 +117,10 @@ impl App {
         // snapping to the current file when entering single-file view.
         let keep_overview = self.is_cursor_in_overview();
         self.is_single_file_view = !self.is_single_file_view;
+        self.revealed_reviewed_file = None;
+        if !self.is_single_file_view {
+            self.revealed_reviewed_hunk = None;
+        }
         // `calculate_file_scroll_offset` changes meaning across modes
         // (single-file stops at review-comments header, all-files
         // accumulates), so re-snap the viewport to the current file.

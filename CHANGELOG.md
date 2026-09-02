@@ -2,6 +2,56 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.24.0] - 2026-08-25
+
+### Bug Fixes
+
+- **tui:** Resume from an editor without querying the cursor (#648)
+- Detect self-hosted GitLab before resolving SSH host (#631)
+
+### Documentation
+
+- Add pacman installation (#635)
+
+### Comment_panel
+
+- Adapt newline hint to terminal (#641)
+
+### Vcs/jj
+
+- Use as_chunks to parse diff metadata (#642)
+## [0.23.1] - 2026-08-20
+
+### Performance
+
+- **comments:** Parse comment markdown with pulldown-cmark (#628)
+- **comments:** Cull comment boxes outside the viewport (#600)
+## [0.23.0] - 2026-08-18
+
+### Bug Fixes
+
+- **vcs:** Quote file paths passed to jj and hg (#619)
+- Resolve the local clone for PRs opened after the first (#593)
+- **jj:** Remove Git staging concepts from local selector (#612)
+- **release:** Dynamically link GNU Linux binaries (#620)
+- **diff:** Keep hunk lines whose content starts with --- or +++ (#534)
+- **test:** Assert the real 50ms first-poll drain timeout (#621)
+
+### Documentation
+
+- Mark Hunk as a standalone binary (#614)
+
+### Features
+
+- Add a summary command (#582)
+
+### Performance
+
+- **tui:** Coalesce queued input events into one repaint (#617)
+
+### Refactor
+
+- **diff:** Use structured file metadata (#622)
 ## [0.22.0] - 2026-08-13
 
 ### Bug Fixes
