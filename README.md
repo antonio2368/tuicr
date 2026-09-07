@@ -294,6 +294,7 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `y` | Copy review to clipboard |
 | `:edit` | Open focused file in `$EDITOR` |
 | `:submit` | Push review to GitHub, GitLab, or Bitbucket |
+| `:open-url` | Open the reviewed PR in the system browser |
 | `:set render-markdown` / `:set no-render-markdown` | Enable / disable rendered Markdown in comments and PR descriptions (enabled by default; configurable with `render_markdown`) |
 | `Tab` in `:` prompt | Complete or cycle commands |
 | `?` | Toggle full help |

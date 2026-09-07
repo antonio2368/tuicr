@@ -1,5 +1,7 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
+#[cfg(any(unix, windows))]
+use std::process::{Command, Stdio};
 
 use crate::app::{
     self, App, CommandCompletionState, ExpandDirection, FileTreeItem, FileTreePrompt, FocusedPanel,
@@ -33,6 +35,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["edit"], CommandKind::Edit),
     CommandSpec::new(&["clip", "export"], CommandKind::Export),
     CommandSpec::new(&["copy-url"], CommandKind::CopyUrl),
+    CommandSpec::new(&["open-url"], CommandKind::OpenUrl),
     CommandSpec::new(
         &["clear"],
         CommandKind::Clear(ClearScope::CommentsAndReviewed),
@@ -146,6 +149,7 @@ enum CommandKind {
     Edit,
     Export,
     CopyUrl,
+    OpenUrl,
     Clear(ClearScope),
     Help,
     MessageDetails,
@@ -403,6 +407,66 @@ fn handle_copy_pr_url(app: &mut App) {
         Ok(true) => app.set_message("PR URL copied to clipboard (via terminal)"),
         Ok(false) => app.set_message("PR URL copied to clipboard"),
         Err(e) => app.set_warning(format!("Failed to copy PR URL: {e}")),
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn browser_command(url: &str) -> Command {
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = Command::new("xdg-open");
+    #[cfg(windows)]
+    let mut command = Command::new("explorer");
+
+    command.arg(url);
+    command
+}
+
+fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(any(unix, windows))]
+    {
+        let mut child = browser_command(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = url;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening URLs is not supported on this platform",
+        ))
+    }
+}
+
+fn handle_open_pr_url(app: &mut App) {
+    let app::DiffSource::PullRequest(pr) = &app.diff_source else {
+        app.set_warning(":open-url only applies in PR mode");
+        return;
+    };
+    let url = pr.url.clone();
+
+    match open_url_in_browser(&url) {
+        Ok(()) => app.set_message("Opened PR in browser"),
+        Err(open_error) => match copy_text_to_clipboard(&url) {
+            Ok(true) => app.set_warning(format!(
+                "Failed to open browser ({open_error}); PR URL copied via terminal"
+            )),
+            Ok(false) => app.set_warning(format!(
+                "Failed to open browser ({open_error}); PR URL copied to clipboard"
+            )),
+            Err(copy_error) => app.set_warning(format!(
+                "Failed to open browser ({open_error}) and copy PR URL ({copy_error})"
+            )),
+        },
     }
 }
 
@@ -888,6 +952,10 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
         }
         CommandKind::CopyUrl => {
             handle_copy_pr_url(app);
+            CommandAfterDispatch::ExitCommandMode
+        }
+        CommandKind::OpenUrl => {
+            handle_open_pr_url(app);
             CommandAfterDispatch::ExitCommandMode
         }
         CommandKind::Clear(scope) => {
@@ -1920,11 +1988,35 @@ mod command_tests {
     }
 
     #[test]
-    fn parses_copy_url_command() {
+    fn parses_pr_url_commands() {
         assert_eq!(
             command_spec_for("copy-url").map(|spec| spec.kind),
             Some(CommandKind::CopyUrl)
         );
+        assert_eq!(
+            command_spec_for("open-url").map(|spec| spec.kind),
+            Some(CommandKind::OpenUrl)
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn browser_command_passes_url_as_one_argument() {
+        use std::ffi::OsStr;
+
+        let url = "https://example.com/pull/42?tab=checks&check_run_id=7";
+        let command = super::browser_command(url);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new(url)]
+        );
+
+        #[cfg(target_os = "macos")]
+        assert_eq!(command.get_program(), OsStr::new("open"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(command.get_program(), OsStr::new("xdg-open"));
+        #[cfg(windows)]
+        assert_eq!(command.get_program(), OsStr::new("explorer"));
     }
 
     #[test]
