@@ -36,6 +36,7 @@ pub fn pr_info_render_height(app: &App) -> usize {
                 info,
                 pr_info_content_width(app.diff_state.viewport_width),
                 &app.theme,
+                app.render_markdown,
             )
             .len()
         })
@@ -52,7 +53,7 @@ pub fn issue_comments_render_height(app: &App) -> usize {
     let mut height = if app.is_single_file_view { 0 } else { 1 };
     let width = app.diff_state.viewport_width.max(1);
     for comment in &info.issue_comments {
-        height += issue_comment_display_lines(comment, width);
+        height += issue_comment_display_lines(comment, width, &app.theme, app.render_markdown);
     }
     height
 }
@@ -78,7 +79,7 @@ pub fn append_pr_info_section(
     };
 
     let content_width = pr_info_content_width(app.diff_state.viewport_width);
-    for mut pr_line in build_pr_info_lines(info, content_width, &app.theme) {
+    for mut pr_line in build_pr_info_lines(info, content_width, &app.theme, app.render_markdown) {
         let indicator = cursor_indicator_spaced(*line_idx, current_line_idx);
         pr_line.spans.insert(
             0,
@@ -131,14 +132,23 @@ pub fn append_issue_comments_section(
         // Derive the row count from the width the box is actually formatted at
         // — `content_width` is the viewport minus the indicator column, which is
         // exactly the offset `issue_comment_display_lines` expects.
-        let rows = issue_comment_display_lines(comment, content_width.saturating_add(1));
+        let rows = issue_comment_display_lines(
+            comment,
+            content_width.saturating_add(1),
+            &app.theme,
+            app.render_markdown,
+        );
         if !crate::ui::diff_view::comment_box_visible(*line_idx, rows, visible) {
             crate::ui::diff_view::skip_comment_box(lines, line_idx, rows);
             continue;
         }
-        for mut comment_line in
-            format_issue_comment_lines(&app.theme, comment, content_width, &presentation)
-        {
+        for mut comment_line in format_issue_comment_lines(
+            &app.theme,
+            comment,
+            content_width,
+            &presentation,
+            app.render_markdown,
+        ) {
             let indicator = cursor_indicator(*line_idx, current_line_idx);
             comment_line.spans.insert(
                 0,
@@ -154,6 +164,7 @@ pub fn build_pr_info_lines(
     info: &PullRequestInfo,
     width: usize,
     theme: &Theme,
+    render_markdown: bool,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let content_width = width.max(1);
@@ -170,8 +181,17 @@ pub fn build_pr_info_lines(
     } else {
         details.body.clone()
     };
-    for paragraph in body.lines() {
-        push_wrapped_line(&mut lines, paragraph.to_string(), content_width);
+    if render_markdown && !details.body.trim().is_empty() {
+        lines.extend(crate::ui::markdown::render(
+            &body,
+            content_width,
+            theme,
+            Style::default().fg(theme.fg_secondary),
+        ));
+    } else {
+        for paragraph in body.lines() {
+            push_wrapped_line(&mut lines, paragraph.to_string(), content_width);
+        }
     }
 
     push_blank(&mut lines);
@@ -270,13 +290,25 @@ pub fn build_pr_info_lines(
 pub fn issue_comment_display_lines(
     comment: &PullRequestIssueComment,
     viewport_width: usize,
+    theme: &Theme,
+    render_markdown: bool,
 ) -> usize {
     let content_area = viewport_width.saturating_sub(10);
-    let visual_lines: usize = comment
-        .body
-        .split('\n')
-        .map(|line| comment_panel::wrap_segments(line, content_area).len())
-        .sum();
+    let visual_lines = if render_markdown {
+        crate::ui::markdown::render(
+            &comment.body,
+            content_area.max(1),
+            theme,
+            Style::default().fg(theme.fg_secondary),
+        )
+        .len()
+    } else {
+        comment
+            .body
+            .split('\n')
+            .map(|line| comment_panel::wrap_segments(line, content_area).len())
+            .sum()
+    };
     2 + visual_lines
 }
 
@@ -285,6 +317,7 @@ fn format_issue_comment_lines(
     comment: &PullRequestIssueComment,
     width: usize,
     presentation: &CommentTypePresentation,
+    render_markdown: bool,
 ) -> Vec<Line<'static>> {
     comment_panel::format_comment_lines(
         theme,
@@ -293,6 +326,7 @@ fn format_issue_comment_lines(
         None,
         width,
         comment.author.as_deref(),
+        render_markdown,
     )
 }
 
@@ -476,7 +510,7 @@ mod tests {
 
     #[test]
     fn should_build_title_and_status_sections() {
-        let lines = build_pr_info_lines(&sample_info(), 80, &Theme::dark());
+        let lines = build_pr_info_lines(&sample_info(), 80, &Theme::dark(), false);
         let rendered = lines
             .iter()
             .map(|line| {
@@ -498,5 +532,30 @@ mod tests {
                 .iter()
                 .any(|line| { line.contains("https://github.com/owner/repo/actions/runs/1") })
         );
+    }
+
+    #[test]
+    fn should_render_markdown_in_pr_description_only_when_enabled() {
+        let mut info = sample_info();
+        info.details.body = "# Overview\n\n**Ship** `carefully`".to_string();
+
+        let source = build_pr_info_lines(&info, 80, &Theme::dark(), false)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .map(|span| span.content.into_owned())
+            .collect::<String>();
+        let rendered = build_pr_info_lines(&info, 80, &Theme::dark(), true)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .map(|span| span.content.into_owned())
+            .collect::<String>();
+
+        assert!(source.contains("# Overview"));
+        assert!(source.contains("**Ship** `carefully`"));
+        assert!(rendered.contains("Overview"));
+        assert!(rendered.contains("Ship carefully"));
+        assert!(!rendered.contains("# Overview"));
+        assert!(!rendered.contains("**"));
+        assert!(!rendered.contains('`'));
     }
 }

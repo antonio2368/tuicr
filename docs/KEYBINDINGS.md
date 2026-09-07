@@ -208,6 +208,8 @@ In command mode,
 | `:submit draft` | Submit a Draft review (pending on GitHub) |
 | `:set wrap` | Enable line wrap in diff view |
 | `:set wrap!` | Toggle line wrap in diff view |
+| `:set render-markdown` | Render Markdown in comments and PR descriptions (on by default; comment editing stays in source form) |
+| `:set no-render-markdown` | Show Markdown source in comments and PR descriptions |
 | `:set relativenumber` / `:set norelativenumber` | Enable / disable relative rendered-row numbers |
 | `:set relativenumber!` | Toggle relative rendered-row numbers |
 | `:set commits` | Show inline commit selector |

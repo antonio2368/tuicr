@@ -46,6 +46,14 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["set wrap!"], CommandKind::ToggleWrap),
     CommandSpec::new(&["wrap"], CommandKind::ToggleWrap),
     CommandSpec::new(
+        &["set render-markdown"],
+        CommandKind::SetRenderMarkdown(true),
+    ),
+    CommandSpec::new(
+        &["set no-render-markdown"],
+        CommandKind::SetRenderMarkdown(false),
+    ),
+    CommandSpec::new(
         &["set relativenumber"],
         CommandKind::SetRelativeLineNumbers(true),
     ),
@@ -146,6 +154,7 @@ enum CommandKind {
     Update,
     SetWrap,
     ToggleWrap,
+    SetRenderMarkdown(bool),
     SetRelativeLineNumbers(bool),
     ToggleRelativeLineNumbers,
     ToggleVim,
@@ -918,6 +927,10 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
         }
         CommandKind::ToggleWrap => {
             app.toggle_diff_wrap();
+            CommandAfterDispatch::ExitCommandMode
+        }
+        CommandKind::SetRenderMarkdown(enabled) => {
+            app.set_render_markdown(enabled);
             CommandAfterDispatch::ExitCommandMode
         }
         CommandKind::SetRelativeLineNumbers(enabled) => {
@@ -1891,6 +1904,18 @@ mod command_tests {
         assert_eq!(
             command_spec_for("set relativenumber!").map(|spec| spec.kind),
             Some(CommandKind::ToggleRelativeLineNumbers)
+        );
+    }
+
+    #[test]
+    fn parses_markdown_rendering_commands() {
+        assert_eq!(
+            command_spec_for("set render-markdown").map(|spec| spec.kind),
+            Some(CommandKind::SetRenderMarkdown(true))
+        );
+        assert_eq!(
+            command_spec_for("set no-render-markdown").map(|spec| spec.kind),
+            Some(CommandKind::SetRenderMarkdown(false))
         );
     }
 

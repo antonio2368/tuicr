@@ -51,6 +51,8 @@ pub(crate) fn annotation_row_height(app: &App, idx: usize) -> usize {
                     &app.theme,
                     summary,
                     app.forge_kind(),
+                    app.diff_state.viewport_width.saturating_sub(1),
+                    app.render_markdown,
                 )
                 .into_iter()
                 .nth(row)
@@ -72,6 +74,8 @@ pub(crate) fn annotation_row_height(app: &App, idx: usize) -> usize {
                     thread,
                     muted,
                     app.forge_kind(),
+                    app.diff_state.viewport_width.saturating_sub(1),
+                    app.render_markdown,
                 )
                 .into_iter()
                 .nth(row)
@@ -228,6 +232,7 @@ fn full_row_text(app: &App, annotation: &AnnotatedLine) -> String {
                             app.diff_state.viewport_width,
                         ),
                         &app.theme,
+                        app.render_markdown,
                     )
                     .into_iter()
                     .nth(*pr_line)
@@ -815,6 +820,16 @@ mod tests {
     #[test]
     fn parity_side_by_side_with_wrap() {
         let mut app = make_app();
+        app.set_diff_wrap(true);
+        render_diff(&mut app, DiffViewMode::SideBySide, 60, 200);
+        assert_coverage(&app, DiffViewMode::SideBySide);
+        assert_parity(&app);
+    }
+
+    #[test]
+    fn parity_side_by_side_with_source_mode_wrap() {
+        let mut app = make_app();
+        app.init_render_markdown(false);
         app.set_diff_wrap(true);
         render_diff(&mut app, DiffViewMode::SideBySide, 60, 200);
         assert_coverage(&app, DiffViewMode::SideBySide);

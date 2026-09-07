@@ -284,6 +284,7 @@ impl App {
             info,
             crate::ui::pr_info_panel::pr_info_content_width(self.diff_state.viewport_width),
             &self.theme,
+            self.render_markdown,
         )
         .iter()
         .map(|line| {

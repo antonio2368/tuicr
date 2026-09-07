@@ -147,6 +147,19 @@ impl SyntaxHighlighter {
         cmark::highlight(self, content)
     }
 
+    /// Highlight the contents of a fenced Markdown code block using its info
+    /// string (for example `sql` in <code>```sql</code>).
+    pub(crate) fn highlight_code_block(
+        &self,
+        language: &str,
+        lines: &[String],
+    ) -> HighlightedLines {
+        let Some(syntax) = self.syntax_set.find_syntax_by_token(language) else {
+            return vec![None; lines.len()];
+        };
+        self.highlight_lines_with(syntax, lines)
+    }
+
     /// Run syntect line-by-line against a resolved syntax, converting to
     /// ratatui spans. Shared by file and markdown highlighting.
     fn highlight_lines_with(

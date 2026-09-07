@@ -15,6 +15,7 @@
 
 - GitHub-style continuous diff in the terminal. Scroll through every changed file in one stream.
 - PR-style comments at the line, range, file, and review level. 
+- Rendered Markdown in comments and PR descriptions, including syntax-highlighted code blocks.
 - Review tracking at file or hunk granularity, persisted across sessions.
 - Three export targets: push a real review to GitHub, GitLab, or Bitbucket, copy structured
   markdown to your clipboard, or pipe to stdout.
@@ -244,6 +245,7 @@ appearance = "system"        # or "dark" / "light"
 mouse = true
 leader = ";"                  # configurable prefix for leader shortcuts
 comment_vim = false           # vim modal editing in the review comment box
+render_markdown = true        # rendered comments and PR descriptions
 relative_line_numbers = false # show rendered-row distances in the diff gutter
 
 [[comment_types]]
@@ -292,6 +294,7 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `y` | Copy review to clipboard |
 | `:edit` | Open focused file in `$EDITOR` |
 | `:submit` | Push review to GitHub, GitLab, or Bitbucket |
+| `:set render-markdown` / `:set no-render-markdown` | Enable / disable rendered Markdown in comments and PR descriptions (enabled by default; configurable with `render_markdown`) |
 | `Tab` in `:` prompt | Complete or cycle commands |
 | `?` | Toggle full help |
 

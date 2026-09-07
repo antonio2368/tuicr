@@ -888,6 +888,20 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                "  :set render-markdown",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  Render Markdown in comments and PR descriptions"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  :set no-render-markdown",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  Show Markdown source"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "  :set commits",
                 Style::default().add_modifier(Modifier::BOLD),
             ),

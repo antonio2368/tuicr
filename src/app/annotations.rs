@@ -125,6 +125,7 @@ impl App {
                 info,
                 crate::ui::pr_info_panel::pr_info_content_width(self.diff_state.viewport_width),
                 &self.theme,
+                self.render_markdown,
             )
             .len();
             for line_idx in 0..pr_line_count {
@@ -142,15 +143,19 @@ impl App {
                 .push(AnnotatedLine::ReviewCommentsHeader);
         }
         for (summary_idx, summary) in self.forge_review_summaries.iter().enumerate() {
-            let summary_lines = crate::forge::remote_comments::summary_display_lines(summary);
+            let summary_lines = crate::ui::comment_panel::remote_summary_display_lines(
+                &self.theme,
+                summary,
+                self.diff_state.viewport_width.saturating_sub(1),
+                self.render_markdown,
+            );
             for _ in 0..summary_lines {
                 self.line_annotations
                     .push(AnnotatedLine::RemoteReviewSummaryLine { summary_idx });
             }
         }
         for (comment_idx, comment) in self.session.review_comments.iter().enumerate() {
-            let comment_lines =
-                Self::comment_display_lines(comment, self.diff_state.viewport_width);
+            let comment_lines = self.comment_display_lines(comment, self.diff_state.viewport_width);
             for _ in 0..comment_lines {
                 self.line_annotations
                     .push(AnnotatedLine::ReviewComment { comment_idx });
@@ -159,7 +164,7 @@ impl App {
 
         // Emit annotation entries for remote review-level threads (line: None).
         {
-            use crate::forge::remote_comments::{PrCommentsVisibility, thread_display_lines};
+            use crate::forge::remote_comments::PrCommentsVisibility;
             let visibility = self.session.remote_comments_visibility;
             if !matches!(visibility, PrCommentsVisibility::Hide) {
                 for (thread_idx, thread) in self.forge_review_threads.iter().enumerate() {
@@ -169,7 +174,15 @@ impl App {
                     let Some(_muted) = visibility.render_decision(thread) else {
                         continue;
                     };
-                    let n = thread_display_lines(thread);
+                    let n = crate::ui::comment_panel::format_remote_thread_lines(
+                        &self.theme,
+                        thread,
+                        _muted,
+                        self.forge_kind(),
+                        self.diff_state.viewport_width.saturating_sub(1),
+                        self.render_markdown,
+                    )
+                    .len();
                     for _ in 0..n {
                         self.line_annotations
                             .push(AnnotatedLine::RemoteThreadLine { thread_idx });
@@ -189,6 +202,8 @@ impl App {
                 let comment_lines = crate::ui::pr_info_panel::issue_comment_display_lines(
                     comment,
                     self.diff_state.viewport_width,
+                    &self.theme,
+                    self.render_markdown,
                 );
                 for _ in 0..comment_lines {
                     self.line_annotations
@@ -236,7 +251,7 @@ impl App {
                         continue;
                     }
                     let comment_lines =
-                        Self::comment_display_lines(comment, self.diff_state.viewport_width);
+                        self.comment_display_lines(comment, self.diff_state.viewport_width);
                     for _ in 0..comment_lines {
                         self.line_annotations.push(AnnotatedLine::FileComment {
                             file_idx,
@@ -359,6 +374,8 @@ impl App {
                                 &remote_index,
                                 self.diff_state.viewport_width,
                                 commit_set.as_ref(),
+                                &self.theme,
+                                self.render_markdown,
                             );
                         }
                         DiffViewMode::SideBySide => {
@@ -373,6 +390,8 @@ impl App {
                                 &remote_index,
                                 self.diff_state.viewport_width,
                                 commit_set.as_ref(),
+                                &self.theme,
+                                self.render_markdown,
                             );
                         }
                     }
@@ -440,6 +459,7 @@ impl App {
         self.refresh_search_matches();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_comments(
         annotations: &mut Vec<AnnotatedLine>,
         file_idx: usize,
@@ -448,6 +468,8 @@ impl App {
         side: LineSide,
         viewport_width: usize,
         commit_set: Option<&std::collections::HashSet<String>>,
+        theme: &crate::theme::Theme,
+        render_markdown: bool,
     ) {
         let Some(ln) = line_no else {
             return;
@@ -471,7 +493,13 @@ impl App {
                 continue;
             }
 
-            let comment_lines = Self::comment_display_lines(comment, viewport_width);
+            let content_area = viewport_width.saturating_sub(10);
+            let comment_lines = 2 + crate::ui::comment_panel::comment_body_display_lines(
+                theme,
+                &comment.content,
+                content_area,
+                render_markdown,
+            );
             for _ in 0..comment_lines {
                 annotations.push(AnnotatedLine::LineComment {
                     file_idx,
@@ -514,6 +542,7 @@ impl App {
         RemoteThreadIndex { by_file }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_remote_threads(
         annotations: &mut Vec<AnnotatedLine>,
         threads: &[crate::forge::remote_comments::RemoteReviewThread],
@@ -521,6 +550,9 @@ impl App {
         path: &std::path::Path,
         line: u32,
         side: LineSide,
+        theme: &crate::theme::Theme,
+        viewport_width: usize,
+        render_markdown: bool,
     ) {
         let Some(file_index) = index.by_file.get(path.to_string_lossy().as_ref()) else {
             return;
@@ -530,7 +562,12 @@ impl App {
         };
         for thread_idx in thread_indices {
             if let Some(thread) = threads.get(*thread_idx) {
-                let n = crate::forge::remote_comments::thread_display_lines(thread);
+                let n = crate::ui::comment_panel::remote_thread_display_lines(
+                    theme,
+                    thread,
+                    viewport_width.saturating_sub(1),
+                    render_markdown,
+                );
                 for _ in 0..n {
                     annotations.push(AnnotatedLine::RemoteThreadLine {
                         thread_idx: *thread_idx,
@@ -553,6 +590,8 @@ impl App {
         remote_index: &RemoteThreadIndex,
         viewport_width: usize,
         commit_set: Option<&std::collections::HashSet<String>>,
+        theme: &crate::theme::Theme,
+        render_markdown: bool,
     ) {
         for (line_idx, diff_line) in lines.iter().enumerate() {
             annotations.push(AnnotatedLine::DiffLine {
@@ -573,6 +612,8 @@ impl App {
                     LineSide::Old,
                     viewport_width,
                     commit_set,
+                    theme,
+                    render_markdown,
                 );
                 Self::push_remote_threads(
                     annotations,
@@ -581,6 +622,9 @@ impl App {
                     path,
                     old_ln,
                     LineSide::Old,
+                    theme,
+                    viewport_width,
+                    render_markdown,
                 );
             }
 
@@ -594,6 +638,8 @@ impl App {
                     LineSide::New,
                     viewport_width,
                     commit_set,
+                    theme,
+                    render_markdown,
                 );
                 Self::push_remote_threads(
                     annotations,
@@ -602,6 +648,9 @@ impl App {
                     path,
                     new_ln,
                     LineSide::New,
+                    theme,
+                    viewport_width,
+                    render_markdown,
                 );
             }
         }
@@ -620,6 +669,8 @@ impl App {
         remote_index: &RemoteThreadIndex,
         viewport_width: usize,
         commit_set: Option<&std::collections::HashSet<String>>,
+        theme: &crate::theme::Theme,
+        render_markdown: bool,
     ) {
         let mut i = 0;
         while i < lines.len() {
@@ -644,6 +695,8 @@ impl App {
                         LineSide::New,
                         viewport_width,
                         commit_set,
+                        theme,
+                        render_markdown,
                     );
                     if let Some(new_ln) = diff_line.new_lineno {
                         Self::push_remote_threads(
@@ -653,6 +706,9 @@ impl App {
                             path,
                             new_ln,
                             LineSide::New,
+                            theme,
+                            viewport_width,
+                            render_markdown,
                         );
                     }
 
@@ -710,6 +766,8 @@ impl App {
                             LineSide::Old,
                             viewport_width,
                             commit_set,
+                            theme,
+                            render_markdown,
                         );
                         if let Some(old_ln) = old_lineno {
                             Self::push_remote_threads(
@@ -719,6 +777,9 @@ impl App {
                                 path,
                                 old_ln,
                                 LineSide::Old,
+                                theme,
+                                viewport_width,
+                                render_markdown,
                             );
                         }
                         Self::push_comments(
@@ -729,6 +790,8 @@ impl App {
                             LineSide::New,
                             viewport_width,
                             commit_set,
+                            theme,
+                            render_markdown,
                         );
                         if let Some(new_ln) = new_lineno {
                             Self::push_remote_threads(
@@ -738,6 +801,9 @@ impl App {
                                 path,
                                 new_ln,
                                 LineSide::New,
+                                theme,
+                                viewport_width,
+                                render_markdown,
                             );
                         }
                     }
@@ -762,6 +828,8 @@ impl App {
                         LineSide::New,
                         viewport_width,
                         commit_set,
+                        theme,
+                        render_markdown,
                     );
                     if let Some(new_ln) = diff_line.new_lineno {
                         Self::push_remote_threads(
@@ -771,6 +839,9 @@ impl App {
                             path,
                             new_ln,
                             LineSide::New,
+                            theme,
+                            viewport_width,
+                            render_markdown,
                         );
                     }
 

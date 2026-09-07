@@ -306,6 +306,8 @@ pub fn format_remote_thread_lines(
     thread: &crate::forge::remote_comments::RemoteReviewThread,
     muted: bool,
     forge_kind: Option<ForgeKind>,
+    width: usize,
+    render_markdown: bool,
 ) -> Vec<Line<'static>> {
     let (badge_fg, border_fg, body_fg) = if muted {
         (theme.fg_dim, theme.fg_dim, theme.fg_dim)
@@ -357,12 +359,14 @@ pub fn format_remote_thread_lines(
             ]));
         }
 
-        for line in comment.body.split('\n') {
-            result.push(Line::from(vec![
-                Span::styled("    │  ".to_string(), border_style),
-                Span::styled(line.to_string(), body_style),
-            ]));
-        }
+        result.extend(remote_body_lines(
+            theme,
+            &comment.body,
+            width,
+            border_style,
+            body_style,
+            render_markdown,
+        ));
 
         is_first = false;
         let _ = iter.peek();
@@ -383,6 +387,8 @@ pub fn format_remote_review_summary_lines(
     theme: &Theme,
     summary: &crate::forge::remote_comments::RemoteReviewSummary,
     forge_kind: Option<ForgeKind>,
+    width: usize,
+    render_markdown: bool,
 ) -> Vec<Line<'static>> {
     let badge_fg = theme.diff_hunk_header;
     let border_fg = theme.diff_hunk_header;
@@ -407,12 +413,14 @@ pub fn format_remote_review_summary_lines(
         Span::styled("─".repeat(28), border_style),
     ]));
 
-    for line in summary.body.split('\n') {
-        result.push(Line::from(vec![
-            Span::styled("    │  ".to_string(), border_style),
-            Span::styled(line.to_string(), body_style),
-        ]));
-    }
+    result.extend(remote_body_lines(
+        theme,
+        &summary.body,
+        width,
+        border_style,
+        body_style,
+        render_markdown,
+    ));
 
     result.push(Line::from(vec![Span::styled(
         "    ╰".to_string() + &"─".repeat(39),
@@ -439,15 +447,32 @@ fn forge_badge_label(kind: Option<ForgeKind>) -> &'static str {
 /// resulting badge reads `[TYPE @name]`, mirroring the remote forge badge
 /// format used for remote PR threads. `None` keeps the existing neutral
 /// `[TYPE]` badge and theme border.
-/// Render `content` as markdown-highlighted, border-prefixed, pre-wrapped lines
-/// (no cursor). Colors come from the active syntect theme. Used for displayed
-/// comment bodies; the editor box does its own variant with cursor handling.
+/// Render `content` as border-prefixed, pre-wrapped lines (no cursor). In
+/// source mode Markdown is syntax-highlighted; in render mode its presentation
+/// form omits source delimiters. The editor has its own cursor-aware variant.
 fn markdown_body_lines(
     theme: &Theme,
     content: &str,
     content_area: usize,
     border_style: Style,
+    render_markdown: bool,
 ) -> Vec<Line<'static>> {
+    if render_markdown {
+        return crate::ui::markdown::render(
+            content,
+            content_area,
+            theme,
+            Style::default().fg(theme.fg_secondary),
+        )
+        .into_iter()
+        .map(|line| {
+            let mut spans = vec![Span::styled(BORDER_PREFIX, border_style)];
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect();
+    }
+
     let lines: Vec<&str> = content.split('\n').collect();
     // Highlight the body as a whole so multi-line constructs (e.g. fenced code)
     // carry state across lines.
@@ -468,6 +493,66 @@ fn markdown_body_lines(
     out
 }
 
+pub(crate) fn comment_body_display_lines(
+    theme: &Theme,
+    content: &str,
+    content_area: usize,
+    render_markdown: bool,
+) -> usize {
+    markdown_body_lines(
+        theme,
+        content,
+        content_area,
+        Style::default(),
+        render_markdown,
+    )
+    .len()
+}
+
+pub(crate) fn remote_thread_display_lines(
+    theme: &Theme,
+    thread: &crate::forge::remote_comments::RemoteReviewThread,
+    width: usize,
+    render_markdown: bool,
+) -> usize {
+    if !render_markdown {
+        return crate::forge::remote_comments::thread_display_lines(thread);
+    }
+    let content_area = width.saturating_sub(BORDER_PREFIX_WIDTH + 1).max(1);
+    1 + thread
+        .comments
+        .iter()
+        .map(|comment| {
+            1 + crate::ui::markdown::render(
+                &comment.body,
+                content_area,
+                theme,
+                Style::default().fg(theme.fg_secondary),
+            )
+            .len()
+        })
+        .sum::<usize>()
+}
+
+pub(crate) fn remote_summary_display_lines(
+    theme: &Theme,
+    summary: &crate::forge::remote_comments::RemoteReviewSummary,
+    width: usize,
+    render_markdown: bool,
+) -> usize {
+    if !render_markdown {
+        return crate::forge::remote_comments::summary_display_lines(summary);
+    }
+    let content_area = width.saturating_sub(BORDER_PREFIX_WIDTH + 1).max(1);
+    2 + crate::ui::markdown::render(
+        &summary.body,
+        content_area,
+        theme,
+        Style::default().fg(theme.fg_secondary),
+    )
+    .len()
+}
+
 pub fn format_comment_lines(
     theme: &Theme,
     comment_type: CommentTypePresentation,
@@ -475,6 +560,7 @@ pub fn format_comment_lines(
     line_range: Option<LineRange>,
     width: usize,
     author: Option<&str>,
+    render_markdown: bool,
 ) -> Vec<Line<'static>> {
     let type_style = styles::comment_type_style(theme, comment_type.color);
     let border_style = match author {
@@ -527,6 +613,7 @@ pub fn format_comment_lines(
         content,
         content_area,
         border_style,
+        render_markdown,
     ));
 
     // Bottom border — "    ╰" = 5 chars, fill to width
@@ -536,6 +623,37 @@ pub fn format_comment_lines(
     )]));
 
     result
+}
+
+fn remote_body_lines(
+    theme: &Theme,
+    content: &str,
+    width: usize,
+    border_style: Style,
+    body_style: Style,
+    render_markdown: bool,
+) -> Vec<Line<'static>> {
+    if render_markdown {
+        let content_area = width.saturating_sub(BORDER_PREFIX_WIDTH + 1).max(1);
+        return crate::ui::markdown::render(content, content_area, theme, body_style)
+            .into_iter()
+            .map(|line| {
+                let mut spans = vec![Span::styled(BORDER_PREFIX, border_style)];
+                spans.extend(line.spans);
+                Line::from(spans)
+            })
+            .collect();
+    }
+
+    content
+        .split('\n')
+        .map(|line| {
+            Line::from(vec![
+                Span::styled(BORDER_PREFIX, border_style),
+                Span::styled(line.to_string(), body_style),
+            ])
+        })
+        .collect()
 }
 
 pub fn render_confirm_dialog(frame: &mut Frame, app: &App, message: &str) {
@@ -611,29 +729,37 @@ mod tests {
         // Viewport widths, including degenerate ones narrower than the box chrome.
         for viewport_width in [9usize, 12, 40, 80, 120] {
             for body in bodies {
-                let comment = crate::model::Comment::new(
-                    body.to_string(),
-                    crate::model::CommentType::from_id("note"),
-                    None,
-                );
-                let rendered = format_comment_lines(
-                    &theme,
-                    CommentTypePresentation {
-                        label: "NOTE".to_string(),
-                        color: Color::Blue,
-                    },
-                    &comment.content,
-                    None,
-                    // What every call site passes: the viewport minus the
-                    // cursor-indicator column.
-                    viewport_width.saturating_sub(1),
-                    None,
-                );
-                assert_eq!(
-                    App::comment_display_lines(&comment, viewport_width),
-                    rendered.len(),
-                    "width={viewport_width} body={body:?}"
-                );
+                for render_markdown in [false, true] {
+                    let comment = crate::model::Comment::new(
+                        body.to_string(),
+                        crate::model::CommentType::from_id("note"),
+                        None,
+                    );
+                    let rendered = format_comment_lines(
+                        &theme,
+                        CommentTypePresentation {
+                            label: "NOTE".to_string(),
+                            color: Color::Blue,
+                        },
+                        &comment.content,
+                        None,
+                        // What every call site passes: the viewport minus the
+                        // cursor-indicator column.
+                        viewport_width.saturating_sub(1),
+                        None,
+                        render_markdown,
+                    );
+                    assert_eq!(
+                        2 + comment_body_display_lines(
+                            &theme,
+                            &comment.content,
+                            viewport_width.saturating_sub(10),
+                            render_markdown,
+                        ),
+                        rendered.len(),
+                        "width={viewport_width} markdown={render_markdown} body={body:?}"
+                    );
+                }
             }
         }
     }
@@ -1031,6 +1157,7 @@ mod tests {
             None,
             80,
             None,
+            false,
         );
         // Header + footer wrap the body; reconstruct must round-trip the text.
         assert_eq!(reconstruct(&lines), content);
@@ -1040,6 +1167,27 @@ mod tests {
             code_line.spans.len() - 1 > 1,
             "expected displayed markdown to be highlighted into multiple spans"
         );
+    }
+
+    #[test]
+    fn displayed_comment_renders_fenced_sql_when_enabled() {
+        let content = "```sql\nSELECT * FROM file('victim.csv', 'CSV', 'x UInt8')\nSETTINGS rename_files_after_processing = 'processed_%a';\n```";
+        let lines = format_comment_lines(
+            &test_theme(),
+            CommentTypePresentation {
+                label: "NOTE".to_string(),
+                color: Color::Blue,
+            },
+            content,
+            None,
+            120,
+            None,
+            true,
+        );
+        let rendered = reconstruct(&lines);
+        assert!(!rendered.contains("```"));
+        assert!(rendered.contains("SELECT * FROM file('victim.csv', 'CSV', 'x UInt8')"));
+        assert!(rendered.contains("SETTINGS rename_files_after_processing = 'processed_%a';"));
     }
 
     #[test]
@@ -1075,8 +1223,14 @@ mod tests {
             }],
         };
 
-        let lines =
-            format_remote_thread_lines(&test_theme(), &thread, false, Some(ForgeKind::GitLab));
+        let lines = format_remote_thread_lines(
+            &test_theme(),
+            &thread,
+            false,
+            Some(ForgeKind::GitLab),
+            80,
+            false,
+        );
         let header = lines[0]
             .spans
             .iter()
@@ -1098,8 +1252,13 @@ mod tests {
             url: String::new(),
         };
 
-        let lines =
-            format_remote_review_summary_lines(&test_theme(), &summary, Some(ForgeKind::GitHub));
+        let lines = format_remote_review_summary_lines(
+            &test_theme(),
+            &summary,
+            Some(ForgeKind::GitHub),
+            80,
+            false,
+        );
         let header = lines[0]
             .spans
             .iter()

@@ -43,6 +43,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
     // Update viewport height for scroll calculations
     app.diff_state.viewport_height = inner.height as usize;
     app.diff_inner_area = Some(inner);
+    app.sync_viewport_width(inner.width as usize);
 
     // Reset comment input annotation offset (will be set if a comment input box is rendered)
     app.comment_input_annotation_offset = None;
@@ -112,6 +113,8 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
             &app.theme,
             summary,
             app.forge_kind(),
+            comment_width,
+            app.render_markdown,
         );
         for mut summary_line in summary_lines {
             let indicator = cursor_indicator(line_idx, current_line_idx);
@@ -146,7 +149,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
             comment_cursor_column = 1 + cursor_info.column;
             comment_input_box_range =
                 Some((line_idx, line_idx + input_lines.len().saturating_sub(1)));
-            let annotations_replaced = App::comment_display_lines(comment, inner.width as usize);
+            let annotations_replaced = app.comment_display_lines(comment, inner.width as usize);
             app.comment_input_annotation_offset =
                 Some((line_idx, input_lines.len(), annotations_replaced));
 
@@ -160,7 +163,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                 line_idx += 1;
             }
         } else {
-            let rows = App::comment_display_lines(comment, inner.width as usize);
+            let rows = app.comment_display_lines(comment, inner.width as usize);
             if !comment_box_visible(line_idx, rows, (visible_start, visible_end)) {
                 skip_comment_box(&mut lines, &mut line_idx, rows);
                 continue;
@@ -172,6 +175,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                 None,
                 comment_width,
                 (comment.author != app.username).then_some(comment.author.as_str()),
+                app.render_markdown,
             );
             for mut comment_line in comment_lines {
                 let indicator = cursor_indicator(line_idx, current_line_idx);
@@ -203,6 +207,8 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                     thread,
                     muted,
                     app.forge_kind(),
+                    comment_width,
+                    app.render_markdown,
                 );
                 for mut comment_line in thread_lines {
                     let indicator = cursor_indicator(line_idx, current_line_idx);
@@ -345,7 +351,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                     comment_input_box_range =
                         Some((line_idx, line_idx + input_lines.len().saturating_sub(1)));
                     let annotations_replaced =
-                        App::comment_display_lines(comment, inner.width as usize);
+                        app.comment_display_lines(comment, inner.width as usize);
                     app.comment_input_annotation_offset =
                         Some((line_idx, input_lines.len(), annotations_replaced));
 
@@ -362,7 +368,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                         line_idx += 1;
                     }
                 } else {
-                    let rows = App::comment_display_lines(comment, inner.width as usize);
+                    let rows = app.comment_display_lines(comment, inner.width as usize);
                     if !comment_box_visible(line_idx, rows, (visible_start, visible_end)) {
                         skip_comment_box(&mut lines, &mut line_idx, rows);
                         continue;
@@ -374,6 +380,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                         None,
                         comment_width,
                         (comment.author != app.username).then_some(comment.author.as_str()),
+                        app.render_markdown,
                     );
                     for mut comment_line in comment_lines {
                         let indicator = cursor_indicator(line_idx, current_line_idx);
@@ -723,10 +730,8 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                             line_idx,
                                             line_idx + input_lines.len().saturating_sub(1),
                                         ));
-                                        let annotations_replaced = App::comment_display_lines(
-                                            comment,
-                                            inner.width as usize,
-                                        );
+                                        let annotations_replaced = app
+                                            .comment_display_lines(comment, inner.width as usize);
                                         app.comment_input_annotation_offset = Some((
                                             line_idx,
                                             input_lines.len(),
@@ -758,10 +763,8 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                             .line_range
                                             .or_else(|| Some(LineRange::single(old_ln)));
                                         let box_top_row = line_idx;
-                                        let rows = App::comment_display_lines(
-                                            comment,
-                                            inner.width as usize,
-                                        );
+                                        let rows = app
+                                            .comment_display_lines(comment, inner.width as usize);
                                         // The bar is recorded either way: it is
                                         // painted above the box, so it can be on
                                         // screen while the box itself is not.
@@ -783,6 +786,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                                 comment_width,
                                                 (comment.author != app.username)
                                                     .then_some(comment.author.as_str()),
+                                                app.render_markdown,
                                             );
                                             for mut comment_line in comment_lines {
                                                 let is_current = line_idx == current_line_idx;
@@ -911,10 +915,8 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                             line_idx,
                                             line_idx + input_lines.len().saturating_sub(1),
                                         ));
-                                        let annotations_replaced = App::comment_display_lines(
-                                            comment,
-                                            inner.width as usize,
-                                        );
+                                        let annotations_replaced = app
+                                            .comment_display_lines(comment, inner.width as usize);
                                         app.comment_input_annotation_offset = Some((
                                             line_idx,
                                             input_lines.len(),
@@ -946,10 +948,8 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                             .line_range
                                             .or_else(|| Some(LineRange::single(new_ln)));
                                         let box_top_row = line_idx;
-                                        let rows = App::comment_display_lines(
-                                            comment,
-                                            inner.width as usize,
-                                        );
+                                        let rows = app
+                                            .comment_display_lines(comment, inner.width as usize);
                                         // The bar is recorded either way: it is
                                         // painted above the box, so it can be on
                                         // screen while the box itself is not.
@@ -971,6 +971,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                                 comment_width,
                                                 (comment.author != app.username)
                                                     .then_some(comment.author.as_str()),
+                                                app.render_markdown,
                                             );
                                             for mut comment_line in comment_lines {
                                                 let indicator =
@@ -1208,7 +1209,6 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
 
     let max_content_width = line_widths.iter().copied().max().unwrap_or(0);
 
-    app.sync_viewport_width(inner.width as usize);
     app.diff_state.max_content_width = max_content_width;
 
     let scroll_offset = app.diff_state.scroll_offset;
@@ -1398,8 +1398,14 @@ fn render_remote_threads_for_anchor(
 
         // Render the entire thread as one fused box so it reads as a
         // single discussion unit.
-        let thread_lines =
-            comment_panel::format_remote_thread_lines(&app.theme, thread, muted, app.forge_kind());
+        let thread_lines = comment_panel::format_remote_thread_lines(
+            &app.theme,
+            thread,
+            muted,
+            app.forge_kind(),
+            app.diff_state.viewport_width.saturating_sub(1),
+            app.render_markdown,
+        );
         let box_top_row = *line_idx;
         for mut comment_line in thread_lines {
             let indicator = cursor_indicator(*line_idx, current_line_idx);

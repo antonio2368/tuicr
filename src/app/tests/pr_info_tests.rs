@@ -197,7 +197,7 @@ fn should_walk_from_overview_to_first_file_with_next_file() {
 #[test]
 fn should_build_pr_info_panel_lines() {
     let lines =
-        crate::ui::pr_info_panel::build_pr_info_lines(&sample_pr_info(), 80, &Theme::dark());
+        crate::ui::pr_info_panel::build_pr_info_lines(&sample_pr_info(), 80, &Theme::dark(), false);
     assert!(lines.len() > 5);
 }
 

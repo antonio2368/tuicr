@@ -270,7 +270,7 @@ pub enum GapCursorHit {
 }
 
 /// Describes what a rendered line represents - built once and used for O(1) cursor queries
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnnotatedLine {
     /// A rendered line of [`App::pr_info`] content
     PrInfoLine { line_idx: usize },
@@ -1103,6 +1103,10 @@ pub struct App {
     pub focused_panel: FocusedPanel,
     pub diff_view_mode: DiffViewMode,
     pub relative_line_numbers: bool,
+    /// Render Markdown syntax in read-only comments and PR descriptions.
+    /// Enabled by default; toggled with `:set render-markdown` and
+    /// `:set no-render-markdown`.
+    pub render_markdown: bool,
     /// Whether file-list rows show per-file added and removed line counts.
     pub show_file_line_stats: bool,
     /// Which side the cursor targets in side-by-side view (old/left vs

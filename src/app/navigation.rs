@@ -312,6 +312,46 @@ impl App {
         self.set_message(format!("Diff wrapping: {status}"));
     }
 
+    pub fn init_render_markdown(&mut self, enabled: bool) {
+        if self.render_markdown != enabled {
+            let anchor = self
+                .line_annotations
+                .get(self.diff_state.cursor_line)
+                .cloned();
+            let occurrence = anchor.as_ref().map(|anchor| {
+                self.line_annotations[..=self
+                    .diff_state
+                    .cursor_line
+                    .min(self.line_annotations.len().saturating_sub(1))]
+                    .iter()
+                    .filter(|annotation| *annotation == anchor)
+                    .count()
+            });
+
+            self.render_markdown = enabled;
+            self.rebuild_annotations();
+            if let (Some(anchor), Some(occurrence)) = (anchor, occurrence)
+                && let Some(line) = self
+                    .line_annotations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, annotation)| **annotation == anchor)
+                    .nth(occurrence.saturating_sub(1))
+                    .map(|(line, _)| line)
+            {
+                self.diff_state.cursor_line = line;
+            }
+            self.diff_state.cursor_line = self.diff_state.cursor_line.min(self.max_cursor_line());
+            self.ensure_cursor_visible();
+        }
+    }
+
+    pub fn set_render_markdown(&mut self, enabled: bool) {
+        self.init_render_markdown(enabled);
+        let status = if enabled { "on" } else { "off" };
+        self.set_message(format!("Markdown rendering: {status}"));
+    }
+
     /// Adjusts scroll_offset so the cursor stays within the visible viewport,
     /// respecting the configured scroll margin (minimum lines from edge).
     pub(in crate::app) fn ensure_cursor_visible(&mut self) {
@@ -1004,15 +1044,20 @@ impl App {
             0
         };
         for summary in &self.forge_review_summaries {
-            height += crate::forge::remote_comments::summary_display_lines(summary);
+            height += crate::ui::comment_panel::remote_summary_display_lines(
+                &self.theme,
+                summary,
+                self.diff_state.viewport_width.saturating_sub(1),
+                self.render_markdown,
+            );
         }
         for comment in &self.session.review_comments {
-            height += Self::comment_display_lines(comment, self.diff_state.viewport_width);
+            height += self.comment_display_lines(comment, self.diff_state.viewport_width);
         }
         // Review-level remote threads (line: None) — must mirror the filter
         // in `rebuild_annotations` or scroll offsets fall out of sync.
         {
-            use crate::forge::remote_comments::{PrCommentsVisibility, thread_display_lines};
+            use crate::forge::remote_comments::PrCommentsVisibility;
             let visibility = self.session.remote_comments_visibility;
             if !matches!(visibility, PrCommentsVisibility::Hide) {
                 for thread in &self.forge_review_threads {
@@ -1022,7 +1067,12 @@ impl App {
                     if visibility.render_decision(thread).is_none() {
                         continue;
                     }
-                    height += thread_display_lines(thread);
+                    height += crate::ui::comment_panel::remote_thread_display_lines(
+                        &self.theme,
+                        thread,
+                        self.diff_state.viewport_width.saturating_sub(1),
+                        self.render_markdown,
+                    );
                 }
             }
         }
@@ -1075,7 +1125,7 @@ impl App {
         // rebuild_annotations renderer uses the same filter, and the two must
         // emit identical row counts or scroll math goes out of sync.
         let remote_thread_rows: HashMap<(u32, LineSide), usize> = {
-            use crate::forge::remote_comments::{RemoteCommentSide, thread_display_lines};
+            use crate::forge::remote_comments::RemoteCommentSide;
             let mut map: HashMap<(u32, LineSide), usize> = HashMap::new();
             let path_str = path.to_string_lossy();
             let visibility = self.session.remote_comments_visibility;
@@ -1091,7 +1141,13 @@ impl App {
                     RemoteCommentSide::Right => LineSide::New,
                     RemoteCommentSide::Left => LineSide::Old,
                 };
-                *map.entry((line, side)).or_default() += thread_display_lines(thread);
+                *map.entry((line, side)).or_default() +=
+                    crate::ui::comment_panel::remote_thread_display_lines(
+                        &self.theme,
+                        thread,
+                        self.diff_state.viewport_width.saturating_sub(1),
+                        self.render_markdown,
+                    );
             }
             map
         };
@@ -1107,7 +1163,7 @@ impl App {
                     continue;
                 }
                 comment_lines +=
-                    Self::comment_display_lines(comment, self.diff_state.viewport_width);
+                    self.comment_display_lines(comment, self.diff_state.viewport_width);
             }
         }
 
@@ -1161,7 +1217,7 @@ impl App {
                                                 commit_set.as_ref(),
                                             )
                                         {
-                                            comment_lines += Self::comment_display_lines(
+                                            comment_lines += self.comment_display_lines(
                                                 comment,
                                                 self.diff_state.viewport_width,
                                             );
@@ -1179,7 +1235,7 @@ impl App {
                                                 commit_set.as_ref(),
                                             )
                                         {
-                                            comment_lines += Self::comment_display_lines(
+                                            comment_lines += self.comment_display_lines(
                                                 comment,
                                                 self.diff_state.viewport_width,
                                             );
@@ -1226,7 +1282,7 @@ impl App {
                                                     commit_set.as_ref(),
                                                 )
                                             {
-                                                comment_lines += Self::comment_display_lines(
+                                                comment_lines += self.comment_display_lines(
                                                     comment,
                                                     self.diff_state.viewport_width,
                                                 );
@@ -1278,8 +1334,8 @@ impl App {
                                                             commit_set.as_ref(),
                                                         )
                                                     {
-                                                        comment_lines +=
-                                                            Self::comment_display_lines(
+                                                        comment_lines += self
+                                                            .comment_display_lines(
                                                                 comment,
                                                                 self.diff_state.viewport_width,
                                                             );
@@ -1299,8 +1355,8 @@ impl App {
                                                             commit_set.as_ref(),
                                                         )
                                                     {
-                                                        comment_lines +=
-                                                            Self::comment_display_lines(
+                                                        comment_lines += self
+                                                            .comment_display_lines(
                                                                 comment,
                                                                 self.diff_state.viewport_width,
                                                             );
@@ -1344,7 +1400,7 @@ impl App {
                                                     commit_set.as_ref(),
                                                 )
                                             {
-                                                comment_lines += Self::comment_display_lines(
+                                                comment_lines += self.comment_display_lines(
                                                     comment,
                                                     self.diff_state.viewport_width,
                                                 );
@@ -1478,15 +1534,16 @@ impl App {
     /// Calculate the number of display lines a comment takes (header + content + footer).
     /// Uses viewport_width to account for pre-wrapped visual segments so the
     /// annotation count stays in sync with what format_comment_lines renders.
-    pub(crate) fn comment_display_lines(comment: &Comment, viewport_width: usize) -> usize {
+    pub(crate) fn comment_display_lines(&self, comment: &Comment, viewport_width: usize) -> usize {
         // Mirrors the content_area calculation in format_comment_lines:
         // indicator(1) + border_prefix(7) + safety_margin(2) = 10
         let content_area = viewport_width.saturating_sub(10);
-        let visual_lines: usize = comment
-            .content
-            .split('\n')
-            .map(|line| crate::ui::comment_panel::wrap_segments(line, content_area).len())
-            .sum();
+        let visual_lines = crate::ui::comment_panel::comment_body_display_lines(
+            &self.theme,
+            &comment.content,
+            content_area,
+            self.render_markdown,
+        );
         2 + visual_lines // top border + visual segments + bottom border
     }
 

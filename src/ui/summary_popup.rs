@@ -284,7 +284,14 @@ fn summary_lines(app: &App, pending: &[PendingComment<'_>], width: usize) -> Sum
             ));
         }
         push_wrapped_header(&mut lines, header, width, idx);
-        push_comment_body(&mut lines, &item.comment.content, width, idx);
+        push_comment_body(
+            &mut lines,
+            &item.comment.content,
+            width,
+            idx,
+            &app.theme,
+            app.render_markdown,
+        );
         comment_ranges.push((start_line, lines.len()));
         targets.push(item.target.clone());
         lines.push(SummaryRenderedLine::plain(Line::default()));
@@ -301,8 +308,26 @@ fn push_comment_body(
     content: &str,
     width: usize,
     comment_idx: usize,
+    theme: &crate::theme::Theme,
+    render_markdown: bool,
 ) {
     let body_width = width.saturating_sub(2).max(1);
+    if render_markdown {
+        for line in crate::ui::markdown::render(
+            content,
+            body_width,
+            theme,
+            Style::default().fg(theme.fg_secondary),
+        ) {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(line.spans);
+            lines.push(SummaryRenderedLine::for_comment(
+                Line::from(spans),
+                comment_idx,
+            ));
+        }
+        return;
+    }
     for source_line in content.split('\n') {
         let body = [Span::raw(source_line.to_string())];
         for mut row in wrap_spans(&body, body_width) {
@@ -754,7 +779,7 @@ mod tests {
     fn j_and_k_select_comments_and_scroll_variable_height_entries_into_view() {
         let mut app = make_app();
         for content in [
-            "first line\nsecond line\nthird line\nfourth line".to_string(),
+            "first paragraph\n\nsecond paragraph\n\nthird paragraph".to_string(),
             "short second".to_string(),
             "a wrapped third comment ".repeat(12),
             "last comment".to_string(),

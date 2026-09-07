@@ -131,6 +131,9 @@ pub struct AppConfig {
     pub initial_commit_selection: Option<String>,
     pub ignore_whitespace: Option<bool>,
     pub wrap: Option<bool>,
+    /// Render Markdown in read-only comments and pull-request descriptions.
+    /// Defaults to true; comment editing always uses Markdown source.
+    pub render_markdown: Option<bool>,
     pub relative_line_numbers: Option<bool>,
     pub export_legend: Option<bool>,
     pub cursor_line: Option<bool>,
@@ -167,6 +170,10 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn render_markdown(&self) -> bool {
+        self.render_markdown.unwrap_or(true)
+    }
+
     /// Effective export settings, layering `[export]` over the older
     /// top-level `export_legend`.
     ///
@@ -201,6 +208,7 @@ const KNOWN_KEYS: &[&str] = &[
     "initial_commit_selection",
     "ignore_whitespace",
     "wrap",
+    "render_markdown",
     "relative_line_numbers",
     "export_legend",
     "cursor_line",
@@ -443,6 +451,7 @@ fn load_config_from_path(path: &Path) -> Result<ConfigLoadOutcome> {
         ),
         ignore_whitespace: read_bool(table, "ignore_whitespace", &mut warnings),
         wrap: read_bool(table, "wrap", &mut warnings),
+        render_markdown: read_bool(table, "render_markdown", &mut warnings),
         export_legend: read_bool(table, "export_legend", &mut warnings),
         cursor_line: read_bool(table, "cursor_line", &mut warnings),
         search_highlight: read_bool(table, "search_highlight", &mut warnings),
@@ -1248,6 +1257,37 @@ mod tests {
         assert_eq!(
             outcome.warnings[0],
             "Warning: Config key 'wrap' must be a boolean; ignoring value"
+        );
+    }
+
+    // render_markdown
+
+    #[test]
+    fn should_default_render_markdown_to_true() {
+        assert!(AppConfig::default().render_markdown());
+    }
+
+    #[test]
+    fn should_parse_render_markdown_false() {
+        let outcome = parse_config("render_markdown = false\n");
+        assert_eq!(
+            outcome.config.as_ref().and_then(|cfg| cfg.render_markdown),
+            Some(false)
+        );
+        assert!(outcome.warnings.is_empty());
+    }
+
+    #[test]
+    fn should_warn_and_ignore_render_markdown_with_invalid_type() {
+        let outcome = parse_config("render_markdown = \"yes\"\n");
+        assert_eq!(
+            outcome.config.as_ref().and_then(|cfg| cfg.render_markdown),
+            None
+        );
+        assert_eq!(outcome.warnings.len(), 1);
+        assert_eq!(
+            outcome.warnings[0],
+            "Warning: Config key 'render_markdown' must be a boolean; ignoring value"
         );
     }
 

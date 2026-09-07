@@ -487,6 +487,7 @@ impl App {
             focused_panel: FocusedPanel::Diff,
             diff_view_mode: DiffViewMode::Unified,
             relative_line_numbers: false,
+            render_markdown: true,
             show_file_line_stats: true,
             cursor_side: LineSide::New,
             file_list_state: FileListState::default(),
