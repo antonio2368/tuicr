@@ -548,6 +548,48 @@ fn comment_line_end(buffer: &str, cursor: usize) -> usize {
     }
 }
 
+/// Move through logical text lines, retaining the original character column
+/// across short lines. The cursor is always returned at a UTF-8 boundary.
+fn comment_vertical_cursor(
+    buffer: &str,
+    cursor: usize,
+    preferred_column: Option<usize>,
+    up: bool,
+) -> Option<(usize, usize)> {
+    let cursor = cursor.min(buffer.len());
+    let current_start = comment_line_start(buffer, cursor);
+    let current_column = buffer[current_start..cursor].chars().count();
+    let preferred_column = preferred_column.unwrap_or(current_column);
+    let current_end = comment_line_end(buffer, cursor);
+
+    let (target_start, target_end) = if up {
+        if current_start == 0 {
+            return None;
+        }
+        let target_end = current_start - 1;
+        let target_start = buffer[..target_end]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        (target_start, target_end)
+    } else {
+        if current_end == buffer.len() {
+            return None;
+        }
+        let target_start = current_end + 1;
+        let target_end = buffer[target_start..]
+            .find('\n')
+            .map_or(buffer.len(), |offset| target_start + offset);
+        (target_start, target_end)
+    };
+
+    let target = &buffer[target_start..target_end];
+    let target_offset = target
+        .char_indices()
+        .nth(preferred_column)
+        .map_or(target.len(), |(offset, _)| offset);
+    Some((target_start + target_offset, preferred_column))
+}
+
 fn comment_word_left(buffer: &str, cursor: usize) -> usize {
     let cursor = cursor.min(buffer.len());
     if cursor == 0 {
@@ -1313,15 +1355,18 @@ pub fn handle_comment_action(app: &mut App, action: Action) {
         Action::InsertChar(c) => {
             app.comment_buffer.insert(app.comment_cursor, c);
             app.comment_cursor += c.len_utf8();
+            app.comment_preferred_column = None;
         }
         Action::Paste(text) => {
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             app.comment_buffer
                 .insert_str(app.comment_cursor, &normalized);
             app.comment_cursor += normalized.len();
+            app.comment_preferred_column = None;
         }
         Action::DeleteChar => {
             app.comment_cursor = delete_char_before(&mut app.comment_buffer, app.comment_cursor);
+            app.comment_preferred_column = None;
         }
         Action::ExitMode => app.exit_comment_mode(),
         Action::SubmitInput => app.save_comment(),
@@ -1329,28 +1374,58 @@ pub fn handle_comment_action(app: &mut App, action: Action) {
         Action::CycleCommentTypeReverse => app.cycle_comment_type_reverse(),
         Action::TextCursorLeft => {
             app.comment_cursor = prev_char_boundary(&app.comment_buffer, app.comment_cursor);
+            app.comment_preferred_column = None;
         }
         Action::TextCursorRight => {
             app.comment_cursor = next_char_boundary(&app.comment_buffer, app.comment_cursor);
+            app.comment_preferred_column = None;
+        }
+        Action::TextCursorUp => {
+            if let Some((cursor, column)) = comment_vertical_cursor(
+                &app.comment_buffer,
+                app.comment_cursor,
+                app.comment_preferred_column,
+                true,
+            ) {
+                app.comment_cursor = cursor;
+                app.comment_preferred_column = Some(column);
+            }
+        }
+        Action::TextCursorDown => {
+            if let Some((cursor, column)) = comment_vertical_cursor(
+                &app.comment_buffer,
+                app.comment_cursor,
+                app.comment_preferred_column,
+                false,
+            ) {
+                app.comment_cursor = cursor;
+                app.comment_preferred_column = Some(column);
+            }
         }
         Action::TextCursorLineStart => {
             app.comment_cursor = comment_line_start(&app.comment_buffer, app.comment_cursor);
+            app.comment_preferred_column = None;
         }
         Action::TextCursorLineEnd => {
             app.comment_cursor = comment_line_end(&app.comment_buffer, app.comment_cursor);
+            app.comment_preferred_column = None;
         }
         Action::TextCursorWordLeft => {
             app.comment_cursor = comment_word_left(&app.comment_buffer, app.comment_cursor);
+            app.comment_preferred_column = None;
         }
         Action::TextCursorWordRight => {
             app.comment_cursor = comment_word_right(&app.comment_buffer, app.comment_cursor);
+            app.comment_preferred_column = None;
         }
         Action::DeleteWord => {
             app.comment_cursor = delete_word_before(&mut app.comment_buffer, app.comment_cursor);
+            app.comment_preferred_column = None;
         }
         Action::ClearLine => {
             app.comment_buffer.clear();
             app.comment_cursor = 0;
+            app.comment_preferred_column = None;
         }
         Action::Quit => app.should_quit = true,
         _ => {}
@@ -1569,6 +1644,12 @@ pub fn handle_visual_action(app: &mut App, action: Action) {
                 app.exit_visual_mode();
             }
         }
+        Action::AddSuggestion => {
+            if !app.enter_suggestion_from_visual() {
+                app.set_warning("Suggestions need contiguous source lines on one diff side");
+                app.exit_visual_mode();
+            }
+        }
         Action::ExportToClipboard => {
             match app.copy_visual_selection() {
                 Ok(0) => app.set_message("Nothing to copy"),
@@ -1751,6 +1832,11 @@ pub fn handle_diff_action(app: &mut App, action: Action) {
                         app.collapse_gap(gap_id);
                     }
                 }
+            }
+        }
+        Action::AddSuggestion => {
+            if !app.enter_suggestion_for_current_line() {
+                app.set_message("Move cursor to a source diff line to add a suggestion");
             }
         }
         _ => handle_shared_normal_action(app, action),
@@ -1957,7 +2043,35 @@ pub fn handle_submit_confirm_action(app: &mut App, action: Action) {
 
 #[cfg(test)]
 mod command_tests {
-    use super::{CommandKind, command_spec_for};
+    use super::{CommandKind, command_spec_for, comment_vertical_cursor};
+
+    #[test]
+    fn vertical_comment_cursor_keeps_column_through_short_utf8_lines() {
+        let buffer = "αβγ\nx\nδεζ";
+        let third_column = "αβ".len();
+
+        let (on_short_line, preferred) =
+            comment_vertical_cursor(buffer, third_column, None, false).unwrap();
+        assert_eq!(on_short_line, "αβγ\n".len() + "x".len());
+        assert_eq!(preferred, 2);
+
+        let (back_on_long_line, preferred) =
+            comment_vertical_cursor(buffer, on_short_line, Some(preferred), false).unwrap();
+        assert_eq!(back_on_long_line, "αβγ\nx\nδε".len());
+        assert_eq!(preferred, 2);
+    }
+
+    #[test]
+    fn vertical_comment_cursor_stays_at_buffer_boundaries() {
+        assert_eq!(
+            comment_vertical_cursor("first\nsecond", 0, None, true),
+            None
+        );
+        assert_eq!(
+            comment_vertical_cursor("first\nsecond", "first\nsecond".len(), None, false),
+            None
+        );
+    }
 
     #[test]
     fn parses_relative_line_number_commands() {

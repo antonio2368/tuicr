@@ -416,6 +416,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Deletion,
                     content: "old".into(),
+                    raw_content: None,
                     old_lineno: Some(1),
                     new_lineno: None,
                     highlighted_spans: None,
@@ -423,6 +424,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Addition,
                     content: "new".into(),
+                    raw_content: None,
                     old_lineno: None,
                     new_lineno: Some(1),
                     highlighted_spans: None,
@@ -430,6 +432,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Addition,
                     content: "another new line".into(),
+                    raw_content: None,
                     old_lineno: None,
                     new_lineno: Some(2),
                     highlighted_spans: None,

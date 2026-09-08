@@ -39,6 +39,9 @@ pub enum Action {
     ToggleReviewed,
     ToggleHunkReviewed,
     AddLineComment,
+    /// Create an editable GitHub-style suggestion from the focused source line
+    /// or the active visual selection.
+    AddSuggestion,
     AddFileComment,
     EditComment,
     /// Edit the comment at cursor with the text cursor at end (vim `A`).
@@ -83,6 +86,8 @@ pub enum Action {
     CompleteCommandReverse,
     TextCursorLeft,
     TextCursorRight,
+    TextCursorUp,
+    TextCursorDown,
     TextCursorLineStart,
     TextCursorLineEnd,
     TextCursorWordLeft,
@@ -226,6 +231,7 @@ fn map_normal_mode(key: KeyEvent, leader_key: char) -> Action {
         (KeyCode::Char('r'), KeyModifiers::NONE) => Action::ToggleReviewed,
         (KeyCode::Char('R'), _) => Action::ToggleHunkReviewed,
         (KeyCode::Char('c'), KeyModifiers::NONE) => Action::AddLineComment,
+        (KeyCode::Char('s'), KeyModifiers::NONE) => Action::AddSuggestion,
         (KeyCode::Char('C'), _) => Action::AddFileComment,
         (KeyCode::Char('i'), KeyModifiers::NONE) => Action::EditComment,
         (KeyCode::Char('A'), _) => Action::EditCommentAtEnd,
@@ -338,6 +344,8 @@ fn map_comment_mode(key: KeyEvent) -> Action {
         }
         (KeyCode::Left, KeyModifiers::NONE) => Action::TextCursorLeft,
         (KeyCode::Right, KeyModifiers::NONE) => Action::TextCursorRight,
+        (KeyCode::Up, KeyModifiers::NONE) => Action::TextCursorUp,
+        (KeyCode::Down, KeyModifiers::NONE) => Action::TextCursorDown,
         // Editing
         (KeyCode::Backspace, mods)
             if mods.contains(KeyModifiers::ALT)
@@ -517,6 +525,7 @@ fn map_visual_mode(key: KeyEvent) -> Action {
         (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => Action::CursorDown(1),
         (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => Action::CursorUp(1),
         (KeyCode::Char('c'), KeyModifiers::NONE) => Action::AddRangeComment,
+        (KeyCode::Char('s'), KeyModifiers::NONE) => Action::AddSuggestion,
         (KeyCode::Enter, KeyModifiers::NONE) => Action::AddRangeComment,
         (KeyCode::Char('y'), KeyModifiers::NONE) => Action::ExportToClipboard,
         (KeyCode::Esc, KeyModifiers::NONE) => Action::ExitMode,
@@ -784,6 +793,18 @@ mod tests {
     }
 
     #[test]
+    fn should_map_s_to_suggestion_in_normal_and_visual_modes() {
+        assert_eq!(
+            map_normal_mode(key(KeyCode::Char('s')), DEFAULT_LEADER_KEY),
+            Action::AddSuggestion
+        );
+        assert_eq!(
+            map_visual_mode(key(KeyCode::Char('s'))),
+            Action::AddSuggestion
+        );
+    }
+
+    #[test]
     fn should_not_map_digits_in_command_mode() {
         for d in 0..=9u8 {
             let c = (b'0' + d) as char;
@@ -844,6 +865,12 @@ mod tests {
     fn should_map_tab_to_cycle_comment_type_in_comment_mode() {
         let action = map_comment_mode(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(action, Action::CycleCommentType);
+    }
+
+    #[test]
+    fn should_map_up_and_down_to_comment_text_line_navigation() {
+        assert_eq!(map_comment_mode(key(KeyCode::Up)), Action::TextCursorUp);
+        assert_eq!(map_comment_mode(key(KeyCode::Down)), Action::TextCursorDown);
     }
 
     #[test]

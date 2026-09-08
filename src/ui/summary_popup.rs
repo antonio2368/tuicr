@@ -17,6 +17,9 @@ use crate::ui::text_utils::wrap_spans;
 struct PendingComment<'a> {
     location: String,
     comment: &'a Comment,
+    /// File context is retained even when the comment is hidden or cannot be
+    /// jumped to from this summary.
+    source_path: Option<&'a Path>,
     target: Option<SummaryCommentTarget>,
 }
 
@@ -137,6 +140,7 @@ fn collect_pending_comments(app: &App) -> Vec<PendingComment<'_>> {
             &mut pending,
             "Review summary".to_string(),
             comment,
+            None,
             app.comment_visible(comment)
                 .then(|| SummaryCommentTarget::Review {
                     comment_id: comment.id.clone(),
@@ -158,6 +162,7 @@ fn collect_pending_comments(app: &App) -> Vec<PendingComment<'_>> {
                 &mut pending,
                 path_display.clone(),
                 comment,
+                Some(path),
                 (file_is_visible && app.comment_visible(comment)).then(|| {
                     SummaryCommentTarget::File {
                         path: path.clone(),
@@ -184,6 +189,7 @@ fn collect_pending_comments(app: &App) -> Vec<PendingComment<'_>> {
                     &mut pending,
                     line_location(path, *line, comment),
                     comment,
+                    Some(path),
                     (file_is_visible && line_is_visible && app.comment_visible(comment)).then(
                         || SummaryCommentTarget::Line {
                             path: path.clone(),
@@ -204,12 +210,14 @@ fn push_if_pending<'a>(
     pending: &mut Vec<PendingComment<'a>>,
     location: String,
     comment: &'a Comment,
+    source_path: Option<&'a Path>,
     target: Option<SummaryCommentTarget>,
 ) {
     if !comment.is_locked() {
         pending.push(PendingComment {
             location,
             comment,
+            source_path,
             target,
         });
     }
@@ -291,6 +299,7 @@ fn summary_lines(app: &App, pending: &[PendingComment<'_>], width: usize) -> Sum
             idx,
             &app.theme,
             app.render_markdown,
+            item.source_path,
         );
         comment_ranges.push((start_line, lines.len()));
         targets.push(item.target.clone());
@@ -310,14 +319,16 @@ fn push_comment_body(
     comment_idx: usize,
     theme: &crate::theme::Theme,
     render_markdown: bool,
+    source_path: Option<&Path>,
 ) {
     let body_width = width.saturating_sub(2).max(1);
     if render_markdown {
-        for line in crate::ui::markdown::render(
+        for line in crate::ui::markdown::render_with_path(
             content,
             body_width,
             theme,
             Style::default().fg(theme.fg_secondary),
+            source_path,
         ) {
             let mut spans = vec![Span::raw("  ")];
             spans.extend(line.spans);
@@ -457,6 +468,7 @@ mod tests {
             .map(|offset| DiffLine {
                 origin: LineOrigin::Context,
                 content: format!("line {}", start + offset),
+                raw_content: None,
                 old_lineno: Some(start + offset),
                 new_lineno: Some(start + offset),
                 highlighted_spans: None,
@@ -738,6 +750,25 @@ mod tests {
             review_pos < line_pos && line_pos < file_pos,
             "popup: {text}"
         );
+    }
+
+    #[test]
+    fn pending_file_comments_retain_source_path_when_the_file_is_not_displayed() {
+        let mut app = make_app();
+        let path = PathBuf::from("hidden.rs");
+        let mut review = FileReview::new(path.clone(), FileStatus::Modified, 0);
+        review.file_comments.push(Comment::new(
+            "```suggestion\nfn main() {}\n```".to_string(),
+            CommentType::from_id("note"),
+            None,
+        ));
+        app.session.files.insert(path.clone(), review);
+
+        let pending = collect_pending_comments(&app);
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].source_path, Some(path.as_path()));
+        assert!(pending[0].target.is_none());
     }
 
     #[test]

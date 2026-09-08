@@ -453,12 +453,21 @@ fn generate_markdown(
         } else {
             format!("**[{comment_type}]** ")
         };
-        let _ = writeln!(
-            md,
-            "{marker} {type_marker}{location}{commit_suffix} - {first_line}"
-        );
-        for line in content_lines {
-            let _ = writeln!(md, "{continuation_indent}{line}");
+        let fenced_first_line = first_line.starts_with("```") || first_line.starts_with("~~~");
+        if fenced_first_line {
+            let _ = writeln!(md, "{marker} {type_marker}{location}{commit_suffix} -");
+            let _ = writeln!(md, "{continuation_indent}{first_line}");
+            for line in content_lines {
+                let _ = writeln!(md, "{continuation_indent}{line}");
+            }
+        } else {
+            let _ = writeln!(
+                md,
+                "{marker} {type_marker}{location}{commit_suffix} - {first_line}"
+            );
+            for line in content_lines {
+                let _ = writeln!(md, "{continuation_indent}{line}");
+            }
         }
     }
 
@@ -1066,6 +1075,38 @@ mod tests {
             markdown.contains(expected),
             "expected multiline comment continuation to align under list text:\n{markdown}"
         );
+    }
+
+    #[test]
+    fn should_keep_a_suggestion_fence_on_its_own_indented_line() {
+        let mut session = ReviewSession::new(
+            PathBuf::from("/tmp/test-repo"),
+            "abc1234def".to_string(),
+            Some("main".to_string()),
+            SessionDiffSource::WorkingTree,
+        );
+        session.add_file(PathBuf::from("src/main.rs"), FileStatus::Modified, 0);
+        session
+            .get_file_mut(&PathBuf::from("src/main.rs"))
+            .unwrap()
+            .add_file_comment(Comment::new(
+                "```suggestion\nreplacement\n```".to_string(),
+                CommentType::from_id("suggestion"),
+                None,
+            ));
+
+        let markdown = generate_markdown(
+            &session,
+            &DiffSource::WorkingTree,
+            &comment_types(),
+            &ExportConfig::default(),
+            &[],
+            None,
+        );
+
+        assert!(markdown.contains(
+            "1. **[SUGGESTION]** `src/main.rs` -\n   ```suggestion\n   replacement\n   ```"
+        ));
     }
 
     #[test]

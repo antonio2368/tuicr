@@ -290,6 +290,7 @@ mod tests {
         DiffLine {
             origin: LineOrigin::Context,
             content: text.to_string(),
+            raw_content: None,
             old_lineno: Some(1),
             new_lineno: Some(1),
             highlighted_spans: None,

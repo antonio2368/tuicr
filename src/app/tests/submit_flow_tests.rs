@@ -67,6 +67,7 @@ fn make_pr_app_with_single_modified_file(file_path: &str) -> App {
                 DiffLine {
                     origin: LineOrigin::Context,
                     content: "a".to_string(),
+                    raw_content: None,
                     old_lineno: Some(10),
                     new_lineno: Some(10),
                     highlighted_spans: None,
@@ -74,6 +75,7 @@ fn make_pr_app_with_single_modified_file(file_path: &str) -> App {
                 DiffLine {
                     origin: LineOrigin::Addition,
                     content: "b".to_string(),
+                    raw_content: None,
                     old_lineno: None,
                     new_lineno: Some(11),
                     highlighted_spans: None,

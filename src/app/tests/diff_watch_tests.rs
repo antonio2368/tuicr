@@ -122,6 +122,7 @@ fn make_hunk(new_start: u32, new_count: u32) -> DiffHunk {
         lines.push(DiffLine {
             origin: LineOrigin::Context,
             content: format!("hunk line {}", new_start + i),
+            raw_content: None,
             old_lineno: Some(new_start + i),
             new_lineno: Some(new_start + i),
             highlighted_spans: None,

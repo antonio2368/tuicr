@@ -290,6 +290,7 @@ fn one_line_hunk() -> DiffHunk {
         lines: vec![DiffLine {
             origin: LineOrigin::Addition,
             content: "let x = 1;".to_string(),
+            raw_content: None,
             old_lineno: None,
             new_lineno: Some(1),
             highlighted_spans: None,

@@ -46,6 +46,7 @@ fn build_scroll_app(n: usize, viewport: usize, scroll_offset_config: usize) -> A
         .map(|i| DiffLine {
             origin: crate::model::LineOrigin::Context,
             content: format!("line {i}"),
+            raw_content: None,
             old_lineno: Some(i as u32),
             new_lineno: Some(i as u32),
             highlighted_spans: None,

@@ -63,6 +63,7 @@ fn line(idx: usize) -> DiffLine {
             LineOrigin::Context
         },
         content,
+        raw_content: None,
         old_lineno: Some(idx as u32 + 1),
         new_lineno: Some(idx as u32 + 1),
         highlighted_spans: Some(spans),

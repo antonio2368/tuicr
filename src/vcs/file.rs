@@ -234,6 +234,7 @@ impl FileBackend {
             diff_lines.push(DiffLine {
                 origin: render_origin,
                 content: content.clone(),
+                raw_content: (lines[i] != content.as_str()).then(|| lines[i].to_string()),
                 old_lineno,
                 new_lineno: Some(line_num),
                 highlighted_spans,

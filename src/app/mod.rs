@@ -1135,6 +1135,9 @@ pub struct App {
     pub(crate) overlay_return_mode: InputMode,
     pub comment_buffer: String,
     pub comment_cursor: usize,
+    /// Logical character column retained while moving through short comment
+    /// lines with Up/Down. Cleared by non-vertical cursor movement and edits.
+    pub comment_preferred_column: Option<usize>,
     /// Config `comment_vim`: vim modal editing in the comment box.
     pub comment_vim_enabled: bool,
     /// Spaces inserted by Tab while typing in the vim comment box (config

@@ -15,7 +15,7 @@
 
 - GitHub-style continuous diff in the terminal. Scroll through every changed file in one stream.
 - PR-style comments at the line, range, file, and review level. 
-- Rendered Markdown in comments and PR descriptions, including syntax-highlighted code blocks.
+- Rendered Markdown in comments and PR descriptions, including syntax-highlighted code blocks and suggestion bodies matched to the reviewed file type.
 - Review tracking at file or hunk granularity, persisted across sessions.
 - Three export targets: push a real review to GitHub, GitLab, or Bitbucket, copy structured
   markdown to your clipboard, or pipe to stdout.
@@ -287,7 +287,10 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `i` / `e` (file tree) | Filter files in / out by regex; narrows the tree **and** the diff |
 | `I` / `E` (file tree) | Clear the include / exclude filter |
 | `c` / `C` | Add line / file comment |
+| `s` | Add an editable GitHub-style fenced `suggestion` for the focused source line |
 | `v` / `V` | Visual mode (range comment) |
+| `s` (visual mode) | Add an editable suggestion for selected contiguous source lines |
+| `↑` / `↓` (comment editor) | Move to the previous / next text line |
 | `r` | Toggle file reviewed |
 | `R` | Toggle hunk reviewed |
 | `e` | Open focused file in `$EDITOR` |

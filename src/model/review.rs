@@ -256,6 +256,7 @@ mod tests {
             lines: vec![DiffLine {
                 origin: LineOrigin::Context,
                 content: content.to_string(),
+                raw_content: None,
                 old_lineno: Some(new_start),
                 new_lineno: Some(new_start),
                 highlighted_spans: None,

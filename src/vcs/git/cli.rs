@@ -800,9 +800,15 @@ fn build_untracked_diff_file(
     }
 
     let content = String::from_utf8_lossy(&bytes);
-    let lines: Vec<String> = content
+    let source_lines: Vec<&str> = content
         .lines()
-        .map(|line| tabify(line.trim_end_matches('\r')))
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let lines: Vec<String> = source_lines.iter().map(|line| tabify(line)).collect();
+    let raw_contents: Vec<Option<String>> = source_lines
+        .iter()
+        .zip(&lines)
+        .map(|(source, display)| (*source != display.as_str()).then(|| (*source).to_string()))
         .collect();
 
     if lines.is_empty() {
@@ -816,6 +822,7 @@ fn build_untracked_diff_file(
         .map(|(idx, content)| DiffLine {
             origin: LineOrigin::Addition,
             content,
+            raw_content: raw_contents[idx].clone(),
             old_lineno: None,
             new_lineno: Some((idx + 1) as u32),
             highlighted_spans: highlighter.highlighted_line_for_diff_with_background(

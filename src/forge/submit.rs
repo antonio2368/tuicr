@@ -191,7 +191,22 @@ fn build_inline_body(comment: &Comment, file_level: bool, config: &ForgeConfig) 
     } else {
         type_tag
     };
-    format!("{prefix}{body}", body = comment.content)
+    prefix_comment_body(&prefix, &comment.content)
+}
+
+/// Markdown fences must start a line. Keeping a comment-type or file-level
+/// prefix on the same line turns a GitHub suggestion into ordinary text.
+fn prefix_comment_body(prefix: &str, body: &str) -> String {
+    if starts_fenced_code_block(body) && !prefix.is_empty() {
+        format!("{prefix}\n{body}")
+    } else {
+        format!("{prefix}{body}")
+    }
+}
+
+fn starts_fenced_code_block(body: &str) -> bool {
+    let first = body.lines().next().unwrap_or_default();
+    first.starts_with("```") || first.starts_with("~~~")
 }
 
 /// Where a local comment is anchored. The caller knows this from how it
@@ -539,10 +554,12 @@ pub fn build_review_body(
             if i > 0 {
                 block.push_str("\n\n");
             }
-            if config.comment_type_prefix && !c.comment_type.is_none() {
-                block.push_str(&format!("[{}] ", c.comment_type.as_str()));
-            }
-            block.push_str(&c.content);
+            let prefix = if config.comment_type_prefix && !c.comment_type.is_none() {
+                format!("[{}] ", c.comment_type.as_str())
+            } else {
+                String::new()
+            };
+            block.push_str(&prefix_comment_body(&prefix, &c.content));
         }
         sections.push(block);
     }
@@ -556,10 +573,18 @@ pub fn build_review_body(
                 String::new()
             };
             let path = item.file.display();
-            block.push_str(&format!(
-                "- {prefix}{path}: {body}\n",
-                body = item.comment.content
-            ));
+            let item_prefix = format!("- {prefix}{path}:");
+            if starts_fenced_code_block(&item.comment.content) {
+                block.push_str(&item_prefix);
+                block.push('\n');
+                for line in item.comment.content.lines() {
+                    block.push_str("  ");
+                    block.push_str(line);
+                    block.push('\n');
+                }
+            } else {
+                block.push_str(&format!("{item_prefix} {}\n", item.comment.content));
+            }
         }
         // strip trailing newline so join below produces one blank line, not two
         if block.ends_with('\n') {
@@ -582,6 +607,7 @@ mod tests {
         DiffLine {
             origin,
             content: String::new(),
+            raw_content: None,
             old_lineno: old,
             new_lineno: new,
             highlighted_spans: None,
@@ -1114,6 +1140,43 @@ mod tests {
             build_inline_body(&comment, true, &default_config()),
             "File-level: untyped"
         );
+    }
+
+    #[test]
+    fn build_inline_body_keeps_suggestion_fence_on_its_own_line() {
+        let comment = Comment::new(
+            "```suggestion\nreplacement\n```".to_string(),
+            CommentType::from_id("suggestion"),
+            Some(LineSide::New),
+        );
+
+        assert_eq!(
+            build_inline_body(&comment, false, &default_config()),
+            "[SUGGESTION] \n```suggestion\nreplacement\n```"
+        );
+        assert_eq!(
+            build_inline_body(&comment, true, &default_config()),
+            "[SUGGESTION] File-level: \n```suggestion\nreplacement\n```"
+        );
+    }
+
+    #[test]
+    fn review_body_indents_fenced_unplaced_suggestions() {
+        let comment = Comment::new(
+            "```suggestion\nreplacement\n```".to_string(),
+            CommentType::from_id("suggestion"),
+            None,
+        );
+        let body = build_review_body(
+            &[],
+            &[MovedToSummaryItem {
+                comment,
+                file: PathBuf::from("src/lib.rs"),
+            }],
+            &default_config(),
+        );
+
+        assert!(body.contains("- [SUGGESTION] src/lib.rs:\n  ```suggestion\n  replacement\n  ```"));
     }
 
     // SubmitEvent

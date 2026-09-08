@@ -40,6 +40,7 @@ fn hunk(start: u32, count: u32) -> DiffHunk {
         .map(|i| DiffLine {
             origin: LineOrigin::Context,
             content: format!("line {}", start + i),
+            raw_content: None,
             old_lineno: Some(start + i),
             new_lineno: Some(start + i),
             highlighted_spans: None,

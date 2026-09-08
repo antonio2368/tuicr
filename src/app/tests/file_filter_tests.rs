@@ -42,6 +42,7 @@ fn hunk() -> DiffHunk {
             DiffLine {
                 origin: LineOrigin::Context,
                 content: "context".to_string(),
+                raw_content: None,
                 old_lineno: Some(1),
                 new_lineno: Some(1),
                 highlighted_spans: None,
@@ -49,6 +50,7 @@ fn hunk() -> DiffHunk {
             DiffLine {
                 origin: LineOrigin::Addition,
                 content: "added".to_string(),
+                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(2),
                 highlighted_spans: None,

@@ -339,6 +339,7 @@ fn parse_hunks(
             let new_count = hunk.new_lines();
 
             let mut line_contents: Vec<String> = Vec::new();
+            let mut raw_contents: Vec<Option<String>> = Vec::new();
             let mut line_origins: Vec<LineOrigin> = Vec::new();
             let mut line_numbers: Vec<(Option<u32>, Option<u32>)> = Vec::new();
 
@@ -353,8 +354,10 @@ fn parse_hunks(
                 };
 
                 let raw = String::from_utf8_lossy(line.content());
-                let content = tabify(raw.trim_end_matches(['\n', '\r']));
+                let source_content = raw.trim_end_matches(['\n', '\r']);
+                let content = tabify(source_content);
 
+                raw_contents.push((content != source_content).then(|| source_content.to_string()));
                 line_contents.push(content);
                 line_origins.push(origin);
                 line_numbers.push((line.old_lineno(), line.new_lineno()));
@@ -388,6 +391,7 @@ fn parse_hunks(
                 lines.push(DiffLine {
                     origin,
                     content,
+                    raw_content: raw_contents[idx].take(),
                     old_lineno,
                     new_lineno,
                     highlighted_spans,
@@ -484,6 +488,13 @@ mod tests {
             "expected tab-expanded content in git diff lines"
         );
         assert!(lines.iter().all(|l| !l.content.contains('\t')));
+
+        let added = lines
+            .iter()
+            .find(|line| line.origin == LineOrigin::Addition)
+            .expect("expected added line");
+        assert_eq!(added.source_content(), "\tnew");
+        assert_eq!(added.raw_content.as_deref(), Some("\tnew"));
     }
 
     #[test]

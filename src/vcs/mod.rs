@@ -86,6 +86,7 @@ pub(crate) fn slice_context_lines(content: &str, start_line: u32, end_line: u32)
         result.push(DiffLine {
             origin: LineOrigin::Context,
             content: tabify(lines[idx]),
+            raw_content: (lines[idx].contains('\t')).then(|| lines[idx].to_string()),
             old_lineno: Some(line_num),
             new_lineno: Some(line_num),
             highlighted_spans: None,
@@ -414,6 +415,8 @@ mod tests {
 
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].content, "    println!(\"hi\");");
+        assert_eq!(lines[0].source_content(), "\tprintln!(\"hi\");");
+        assert_eq!(lines[0].raw_content.as_deref(), Some("\tprintln!(\"hi\");"));
     }
 
     fn vue_diff_file(
@@ -430,6 +433,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Deletion,
                     content: deleted_line.to_string(),
+                    raw_content: None,
                     old_lineno: Some(target_line),
                     new_lineno: None,
                     highlighted_spans: None,
@@ -437,6 +441,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Addition,
                     content: added_line.to_string(),
+                    raw_content: None,
                     old_lineno: None,
                     new_lineno: Some(target_line),
                     highlighted_spans: None,

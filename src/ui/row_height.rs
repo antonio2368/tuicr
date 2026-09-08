@@ -456,6 +456,7 @@ mod tests {
                 .map(|n| DiffLine {
                     origin: LineOrigin::Context,
                     content: format!("ctx line {n}"),
+                    raw_content: None,
                     old_lineno: Some(n),
                     new_lineno: Some(n),
                     highlighted_spans: None,
@@ -492,6 +493,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Context,
                     content: "context short".to_string(),
+                    raw_content: None,
                     old_lineno: Some(30),
                     new_lineno: Some(30),
                     highlighted_spans: None,
@@ -499,6 +501,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Deletion,
                     content: long_left,
+                    raw_content: None,
                     old_lineno: Some(31),
                     new_lineno: None,
                     highlighted_spans: None,
@@ -506,6 +509,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Addition,
                     content: long_right,
+                    raw_content: None,
                     old_lineno: None,
                     new_lineno: Some(31),
                     highlighted_spans: None,
@@ -513,6 +517,7 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Addition,
                     content: "y".to_string(),
+                    raw_content: None,
                     old_lineno: None,
                     new_lineno: Some(32),
                     highlighted_spans: None,
@@ -528,6 +533,7 @@ mod tests {
             lines: vec![DiffLine {
                 origin: LineOrigin::Context,
                 content: "tail".to_string(),
+                raw_content: None,
                 old_lineno: Some(100),
                 new_lineno: Some(100),
                 highlighted_spans: None,

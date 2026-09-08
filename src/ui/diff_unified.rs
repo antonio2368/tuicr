@@ -331,19 +331,21 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
 
                 if is_being_edited {
                     // Render the inline input instead
-                    let (input_lines, cursor_info) = comment_panel::format_comment_input_lines(
-                        &app.theme,
-                        comment_type_presentation(app, &app.comment_type),
-                        &app.comment_buffer,
-                        app.comment_cursor,
-                        None,
-                        true,
-                        comment_width,
-                        app.comment_vim_mode_label()
-                            .as_ref()
-                            .map(|(t, w)| (t.as_str(), *w)),
-                        app.supports_keyboard_enhancement,
-                    );
+                    let (input_lines, cursor_info) =
+                        comment_panel::format_comment_input_lines_with_path(
+                            &app.theme,
+                            comment_type_presentation(app, &app.comment_type),
+                            &app.comment_buffer,
+                            app.comment_cursor,
+                            None,
+                            true,
+                            comment_width,
+                            app.comment_vim_mode_label()
+                                .as_ref()
+                                .map(|(t, w)| (t.as_str(), *w)),
+                            app.supports_keyboard_enhancement,
+                            Some(path),
+                        );
                     // Track cursor position: logical line = current line_idx + cursor offset within input
                     comment_cursor_logical_line = Some(line_idx + cursor_info.line_offset);
                     // Column = indicator (1) + cursor_info.column
@@ -373,7 +375,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                         skip_comment_box(&mut lines, &mut line_idx, rows);
                         continue;
                     }
-                    let comment_lines = comment_panel::format_comment_lines(
+                    let comment_lines = comment_panel::format_comment_lines_with_path(
                         &app.theme,
                         comment_type_presentation(app, &comment.comment_type),
                         &comment.content,
@@ -381,6 +383,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                         comment_width,
                         (comment.author != app.username).then_some(comment.author.as_str()),
                         app.render_markdown,
+                        Some(path),
                     );
                     for mut comment_line in comment_lines {
                         let indicator = cursor_indicator(line_idx, current_line_idx);
@@ -400,7 +403,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
 
         // Render inline input for new file-level comment
         if is_file_comment_mode && app.editing_comment_id.is_none() {
-            let (input_lines, cursor_info) = comment_panel::format_comment_input_lines(
+            let (input_lines, cursor_info) = comment_panel::format_comment_input_lines_with_path(
                 &app.theme,
                 comment_type_presentation(app, &app.comment_type),
                 &app.comment_buffer,
@@ -412,6 +415,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                     .as_ref()
                     .map(|(t, w)| (t.as_str(), *w)),
                 app.supports_keyboard_enhancement,
+                Some(path),
             );
             // Track cursor position
             comment_cursor_logical_line = Some(line_idx + cursor_info.line_offset);
@@ -709,7 +713,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                             .map(|(r, _)| r)
                                             .or_else(|| Some(LineRange::single(old_ln)));
                                         let (input_lines, cursor_info) =
-                                            comment_panel::format_comment_input_lines(
+                                            comment_panel::format_comment_input_lines_with_path(
                                                 &app.theme,
                                                 comment_type_presentation(app, &app.comment_type),
                                                 &app.comment_buffer,
@@ -721,6 +725,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                                     .as_ref()
                                                     .map(|(t, w)| (t.as_str(), *w)),
                                                 app.supports_keyboard_enhancement,
+                                                Some(path),
                                             );
                                         comment_cursor_logical_line =
                                             Some(line_idx + cursor_info.line_offset);
@@ -775,19 +780,21 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                         ) {
                                             skip_comment_box(&mut lines, &mut line_idx, rows);
                                         } else {
-                                            let comment_lines = comment_panel::format_comment_lines(
-                                                &app.theme,
-                                                comment_type_presentation(
-                                                    app,
-                                                    &comment.comment_type,
-                                                ),
-                                                &comment.content,
-                                                line_range,
-                                                comment_width,
-                                                (comment.author != app.username)
-                                                    .then_some(comment.author.as_str()),
-                                                app.render_markdown,
-                                            );
+                                            let comment_lines =
+                                                comment_panel::format_comment_lines_with_path(
+                                                    &app.theme,
+                                                    comment_type_presentation(
+                                                        app,
+                                                        &comment.comment_type,
+                                                    ),
+                                                    &comment.content,
+                                                    line_range,
+                                                    comment_width,
+                                                    (comment.author != app.username)
+                                                        .then_some(comment.author.as_str()),
+                                                    app.render_markdown,
+                                                    Some(path),
+                                                );
                                             for mut comment_line in comment_lines {
                                                 let is_current = line_idx == current_line_idx;
                                                 let indicator =
@@ -834,7 +841,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                 .map(|(r, _)| r)
                                 .or_else(|| Some(LineRange::single(old_ln)));
                             let (input_lines, cursor_info) =
-                                comment_panel::format_comment_input_lines(
+                                comment_panel::format_comment_input_lines_with_path(
                                     &app.theme,
                                     comment_type_presentation(app, &app.comment_type),
                                     &app.comment_buffer,
@@ -846,6 +853,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                         .as_ref()
                                         .map(|(t, w)| (t.as_str(), *w)),
                                     app.supports_keyboard_enhancement,
+                                    Some(path),
                                 );
                             comment_cursor_logical_line = Some(line_idx + cursor_info.line_offset);
                             comment_cursor_column = 1 + cursor_info.column;
@@ -894,7 +902,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                             .map(|(r, _)| r)
                                             .or_else(|| Some(LineRange::single(new_ln)));
                                         let (input_lines, cursor_info) =
-                                            comment_panel::format_comment_input_lines(
+                                            comment_panel::format_comment_input_lines_with_path(
                                                 &app.theme,
                                                 comment_type_presentation(app, &app.comment_type),
                                                 &app.comment_buffer,
@@ -906,6 +914,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                                     .as_ref()
                                                     .map(|(t, w)| (t.as_str(), *w)),
                                                 app.supports_keyboard_enhancement,
+                                                Some(path),
                                             );
                                         comment_cursor_logical_line =
                                             Some(line_idx + cursor_info.line_offset);
@@ -960,19 +969,21 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                         ) {
                                             skip_comment_box(&mut lines, &mut line_idx, rows);
                                         } else {
-                                            let comment_lines = comment_panel::format_comment_lines(
-                                                &app.theme,
-                                                comment_type_presentation(
-                                                    app,
-                                                    &comment.comment_type,
-                                                ),
-                                                &comment.content,
-                                                line_range,
-                                                comment_width,
-                                                (comment.author != app.username)
-                                                    .then_some(comment.author.as_str()),
-                                                app.render_markdown,
-                                            );
+                                            let comment_lines =
+                                                comment_panel::format_comment_lines_with_path(
+                                                    &app.theme,
+                                                    comment_type_presentation(
+                                                        app,
+                                                        &comment.comment_type,
+                                                    ),
+                                                    &comment.content,
+                                                    line_range,
+                                                    comment_width,
+                                                    (comment.author != app.username)
+                                                        .then_some(comment.author.as_str()),
+                                                    app.render_markdown,
+                                                    Some(path),
+                                                );
                                             for mut comment_line in comment_lines {
                                                 let indicator =
                                                     cursor_indicator(line_idx, current_line_idx);
@@ -1018,7 +1029,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                 .map(|(r, _)| r)
                                 .or_else(|| Some(LineRange::single(new_ln)));
                             let (input_lines, cursor_info) =
-                                comment_panel::format_comment_input_lines(
+                                comment_panel::format_comment_input_lines_with_path(
                                     &app.theme,
                                     comment_type_presentation(app, &app.comment_type),
                                     &app.comment_buffer,
@@ -1030,6 +1041,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                                         .as_ref()
                                         .map(|(t, w)| (t.as_str(), *w)),
                                     app.supports_keyboard_enhancement,
+                                    Some(path),
                                 );
                             comment_cursor_logical_line = Some(line_idx + cursor_info.line_offset);
                             comment_cursor_column = 1 + cursor_info.column;
@@ -1548,6 +1560,7 @@ mod remote_comments_snapshot_tests {
             DiffLine {
                 origin: LineOrigin::Context,
                 content: "first".to_string(),
+                raw_content: None,
                 old_lineno: Some(1),
                 new_lineno: Some(1),
                 highlighted_spans: None,
@@ -1555,6 +1568,7 @@ mod remote_comments_snapshot_tests {
             DiffLine {
                 origin: LineOrigin::Addition,
                 content: "second".to_string(),
+                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(2),
                 highlighted_spans: None,
@@ -1735,6 +1749,7 @@ mod remote_comments_snapshot_tests {
             .map(|(i, line)| DiffLine {
                 origin: LineOrigin::Context,
                 content: line.to_string(),
+                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(i as u32 + 1),
                 highlighted_spans: None,
@@ -1973,6 +1988,7 @@ mod remote_comments_snapshot_tests {
             lines: vec![DiffLine {
                 origin: LineOrigin::Addition,
                 content: long.clone(),
+                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(1),
                 highlighted_spans: None,
@@ -2035,6 +2051,7 @@ mod remote_comments_snapshot_tests {
             .map(|n| DiffLine {
                 origin: LineOrigin::Addition,
                 content: format!("line {n}"),
+                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(n),
                 highlighted_spans: None,
@@ -2114,6 +2131,7 @@ mod remote_comments_snapshot_tests {
             .map(|i| DiffLine {
                 origin: LineOrigin::Addition,
                 content: long.clone(),
+                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(i + 1),
                 highlighted_spans: None,
@@ -2122,6 +2140,7 @@ mod remote_comments_snapshot_tests {
         lines.push(DiffLine {
             origin: LineOrigin::Addition,
             content: "LASTLINEMARKER".to_string(),
+            raw_content: None,
             old_lineno: None,
             new_lineno: Some(31),
             highlighted_spans: None,
@@ -2190,6 +2209,7 @@ mod remote_comments_snapshot_tests {
             lines: vec![DiffLine {
                 origin: LineOrigin::Addition,
                 content: long.clone(),
+                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(1),
                 highlighted_spans: None,

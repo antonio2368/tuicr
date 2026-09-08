@@ -512,6 +512,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                "  s         ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Add editable suggestion for the source line"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "  C         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
@@ -588,6 +595,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                "  s         ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Create editable suggestion for selected source lines"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "  Esc/v/V   ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
@@ -633,6 +647,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw("Line start/end"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  Up/Down   ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Previous/next text line"),
         ]),
         Line::from(vec![
             Span::styled(

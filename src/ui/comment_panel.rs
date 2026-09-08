@@ -5,6 +5,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
+use std::path::Path;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::App;
@@ -121,6 +122,34 @@ pub fn format_comment_input_lines(
     vim_mode: Option<(&str, bool)>,
     supports_keyboard_enhancement: bool,
 ) -> (Vec<Line<'static>>, CommentCursorInfo) {
+    format_comment_input_lines_with_path(
+        theme,
+        comment_type,
+        buffer,
+        cursor_pos,
+        line_range,
+        is_editing,
+        width,
+        vim_mode,
+        supports_keyboard_enhancement,
+        None,
+    )
+}
+
+/// Path-aware variant for inline comments attached to a reviewed file.
+#[allow(clippy::too_many_arguments)]
+pub fn format_comment_input_lines_with_path(
+    theme: &Theme,
+    comment_type: CommentTypePresentation,
+    buffer: &str,
+    cursor_pos: usize,
+    line_range: Option<LineRange>,
+    is_editing: bool,
+    width: usize,
+    vim_mode: Option<(&str, bool)>,
+    supports_keyboard_enhancement: bool,
+    source_path: Option<&Path>,
+) -> (Vec<Line<'static>>, CommentCursorInfo) {
     let type_style = styles::comment_type_style(theme, comment_type.color);
     let border_style = styles::comment_border_style(theme, comment_type.color);
     let cursor_style = Style::default()
@@ -201,7 +230,11 @@ pub fn format_comment_input_lines(
         let buffer_lines: Vec<&str> = buffer.split('\n').collect();
         // Markdown-highlight the in-progress text; colors come from the active
         // syntect theme (same engine/theme as diff code highlighting).
-        let highlighted = theme.syntax_highlighter().highlight_markdown_body(buffer);
+        let highlighter = theme.syntax_highlighter();
+        let highlighted = match source_path {
+            Some(path) => highlighter.highlight_markdown_body_with_path(buffer, Some(path)),
+            None => highlighter.highlight_markdown_body(buffer),
+        };
         let mut byte_offset = 0;
         // Tracks how many visual lines have been pushed so far (not counting the header).
         let mut total_visual_lines: usize = 0;
@@ -366,6 +399,7 @@ pub fn format_remote_thread_lines(
             border_style,
             body_style,
             render_markdown,
+            (!thread.path.is_empty()).then(|| Path::new(&thread.path)),
         ));
 
         is_first = false;
@@ -420,6 +454,7 @@ pub fn format_remote_review_summary_lines(
         border_style,
         body_style,
         render_markdown,
+        None,
     ));
 
     result.push(Line::from(vec![Span::styled(
@@ -456,13 +491,15 @@ fn markdown_body_lines(
     content_area: usize,
     border_style: Style,
     render_markdown: bool,
+    source_path: Option<&Path>,
 ) -> Vec<Line<'static>> {
     if render_markdown {
-        return crate::ui::markdown::render(
+        return crate::ui::markdown::render_with_path(
             content,
             content_area,
             theme,
             Style::default().fg(theme.fg_secondary),
+            source_path,
         )
         .into_iter()
         .map(|line| {
@@ -476,7 +513,11 @@ fn markdown_body_lines(
     let lines: Vec<&str> = content.split('\n').collect();
     // Highlight the body as a whole so multi-line constructs (e.g. fenced code)
     // carry state across lines.
-    let highlighted = theme.syntax_highlighter().highlight_markdown_body(content);
+    let highlighter = theme.syntax_highlighter();
+    let highlighted = match source_path {
+        Some(path) => highlighter.highlight_markdown_body_with_path(content, Some(path)),
+        None => highlighter.highlight_markdown_body(content),
+    };
 
     let mut out = Vec::new();
     for (idx, text) in lines.iter().enumerate() {
@@ -505,6 +546,7 @@ pub(crate) fn comment_body_display_lines(
         content_area,
         Style::default(),
         render_markdown,
+        None,
     )
     .len()
 }
@@ -562,6 +604,30 @@ pub fn format_comment_lines(
     author: Option<&str>,
     render_markdown: bool,
 ) -> Vec<Line<'static>> {
+    format_comment_lines_with_path(
+        theme,
+        comment_type,
+        content,
+        line_range,
+        width,
+        author,
+        render_markdown,
+        None,
+    )
+}
+
+/// Path-aware variant for comments belonging to a reviewed file.
+#[allow(clippy::too_many_arguments)]
+pub fn format_comment_lines_with_path(
+    theme: &Theme,
+    comment_type: CommentTypePresentation,
+    content: &str,
+    line_range: Option<LineRange>,
+    width: usize,
+    author: Option<&str>,
+    render_markdown: bool,
+    source_path: Option<&Path>,
+) -> Vec<Line<'static>> {
     let type_style = styles::comment_type_style(theme, comment_type.color);
     let border_style = match author {
         Some(name) => Style::default()
@@ -614,6 +680,7 @@ pub fn format_comment_lines(
         content_area,
         border_style,
         render_markdown,
+        source_path,
     ));
 
     // Bottom border — "    ╰" = 5 chars, fill to width
@@ -632,17 +699,24 @@ fn remote_body_lines(
     border_style: Style,
     body_style: Style,
     render_markdown: bool,
+    source_path: Option<&Path>,
 ) -> Vec<Line<'static>> {
     if render_markdown {
         let content_area = width.saturating_sub(BORDER_PREFIX_WIDTH + 1).max(1);
-        return crate::ui::markdown::render(content, content_area, theme, body_style)
-            .into_iter()
-            .map(|line| {
-                let mut spans = vec![Span::styled(BORDER_PREFIX, border_style)];
-                spans.extend(line.spans);
-                Line::from(spans)
-            })
-            .collect();
+        return crate::ui::markdown::render_with_path(
+            content,
+            content_area,
+            theme,
+            body_style,
+            source_path,
+        )
+        .into_iter()
+        .map(|line| {
+            let mut spans = vec![Span::styled(BORDER_PREFIX, border_style)];
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect();
     }
 
     content
@@ -1188,6 +1262,95 @@ mod tests {
         assert!(!rendered.contains("```"));
         assert!(rendered.contains("SELECT * FROM file('victim.csv', 'CSV', 'x UInt8')"));
         assert!(rendered.contains("SETTINGS rename_files_after_processing = 'processed_%a';"));
+    }
+
+    #[test]
+    fn suggestion_uses_reviewed_file_syntax_in_editor_and_display() {
+        let theme = test_theme();
+        let suggestion = "```suggestion\nfn main() { println!(\"ok\"); }\n```";
+        let declared = "```rust\nfn main() { println!(\"ok\"); }\n```";
+        let presentation = CommentTypePresentation {
+            label: "NOTE".to_string(),
+            color: Color::Blue,
+        };
+
+        let (editor, _) = format_comment_input_lines_with_path(
+            &theme,
+            presentation.clone(),
+            suggestion,
+            suggestion.len(),
+            None,
+            false,
+            120,
+            None,
+            true,
+            Some(Path::new("src/main.rs")),
+        );
+        let (declared_editor, _) = format_comment_input_lines(
+            &theme,
+            presentation.clone(),
+            declared,
+            declared.len(),
+            None,
+            false,
+            120,
+            None,
+            true,
+        );
+        assert_eq!(reconstruct(&editor), suggestion);
+        assert_eq!(editor[2].spans, declared_editor[2].spans);
+
+        let displayed = format_comment_lines_with_path(
+            &theme,
+            presentation.clone(),
+            suggestion,
+            None,
+            120,
+            None,
+            true,
+            Some(Path::new("src/main.rs")),
+        );
+        let declared_display =
+            format_comment_lines(&theme, presentation, declared, None, 120, None, true);
+        assert_eq!(reconstruct(&displayed), "fn main() { println!(\"ok\"); }");
+        assert_eq!(displayed[1].spans, declared_display[1].spans);
+    }
+
+    #[test]
+    fn suggestion_path_highlighting_does_not_change_comment_height() {
+        let theme = test_theme();
+        let content = "```suggestion\nfn main() { println!(\"ok\"); }\n```";
+        let comment = crate::model::Comment::new(
+            content.to_string(),
+            crate::model::CommentType::from_id("note"),
+            None,
+        );
+
+        for viewport_width in [9usize, 12, 40, 80] {
+            let rendered = format_comment_lines_with_path(
+                &theme,
+                CommentTypePresentation {
+                    label: "NOTE".to_string(),
+                    color: Color::Blue,
+                },
+                content,
+                None,
+                viewport_width.saturating_sub(1),
+                None,
+                true,
+                Some(Path::new("src/main.rs")),
+            );
+            assert_eq!(
+                rendered.len(),
+                2 + comment_body_display_lines(
+                    &theme,
+                    &comment.content,
+                    viewport_width.saturating_sub(10),
+                    true,
+                ),
+                "width={viewport_width}"
+            );
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use std::path::Path;
 
 use crate::theme::Theme;
 use crate::ui::text_utils::wrap_spans;
@@ -19,6 +20,7 @@ struct ListState {
 
 struct Renderer<'a> {
     theme: &'a Theme,
+    source_path: Option<&'a Path>,
     base: Style,
     styles: Vec<Style>,
     lines: Vec<Line<'static>>,
@@ -33,9 +35,10 @@ struct Renderer<'a> {
 }
 
 impl<'a> Renderer<'a> {
-    fn new(theme: &'a Theme, base: Style) -> Self {
+    fn new(theme: &'a Theme, base: Style, source_path: Option<&'a Path>) -> Self {
         Self {
             theme,
+            source_path,
             base,
             styles: vec![base],
             lines: Vec::new(),
@@ -296,7 +299,7 @@ impl<'a> Renderer<'a> {
         let highlighted = self
             .theme
             .syntax_highlighter()
-            .highlight_code_block(&language, &code_lines);
+            .highlight_markdown_code_block(&language, &code_lines, self.source_path);
         for (idx, line) in code_lines.into_iter().enumerate() {
             let spans = highlighted
                 .get(idx)
@@ -364,13 +367,26 @@ pub(crate) fn render(
     theme: &Theme,
     base_style: Style,
 ) -> Vec<Line<'static>> {
+    render_with_path(content, width, theme, base_style, None)
+}
+
+/// Render Markdown with optional reviewed-file syntax for suggestion fences.
+/// The path affects presentation only; `content` and its fence tokens stay
+/// source-exact.
+pub(crate) fn render_with_path(
+    content: &str,
+    width: usize,
+    theme: &Theme,
+    base_style: Style,
+    source_path: Option<&Path>,
+) -> Vec<Line<'static>> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_GFM);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_TASKLISTS);
 
-    let mut renderer = Renderer::new(theme, base_style);
+    let mut renderer = Renderer::new(theme, base_style, source_path);
     for event in Parser::new_ext(content, options) {
         match event {
             Event::Start(tag) => renderer.start(tag),
@@ -578,5 +594,40 @@ mod tests {
         assert!(text.contains("SELECT * FROM file('victim.csv', 'CSV', 'x UInt8')"));
         assert!(text.contains("SETTINGS rename_files_after_processing = 'processed_%a';"));
         assert!(lines.iter().any(|line| line.spans.len() > 1));
+    }
+
+    #[test]
+    fn renders_suggestion_contents_with_the_reviewed_file_syntax() {
+        let theme = Theme::dark();
+        let suggestion = "```suggestion\nfn main() { println!(\"ok\"); }\n```";
+        let declared = "```rust\nfn main() { println!(\"ok\"); }\n```";
+
+        let inferred = render_with_path(
+            suggestion,
+            100,
+            &theme,
+            Style::default(),
+            Some(Path::new("src/main.rs")),
+        );
+        let explicit = render(declared, 100, &theme, Style::default());
+
+        assert_eq!(text(&inferred), text(&explicit));
+        assert_eq!(inferred[0].spans, explicit[0].spans);
+    }
+
+    #[test]
+    fn preserves_long_suggestion_fence_source_while_rendering() {
+        let source = "````suggestion:-1+2\nfn main() {}\n````";
+        let lines = render_with_path(
+            source,
+            100,
+            &Theme::dark(),
+            Style::default(),
+            Some(Path::new("main.rs")),
+        );
+
+        assert_eq!(text(&lines), ["fn main() {}"]);
+        assert!(source.starts_with("````suggestion:-1+2"));
+        assert!(source.ends_with("````"));
     }
 }

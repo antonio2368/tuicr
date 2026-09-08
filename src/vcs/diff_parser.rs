@@ -105,6 +105,7 @@ where
     }
 
     let mut line_contents = Vec::new();
+    let mut raw_contents = Vec::new();
     let mut line_origins = Vec::new();
     let mut line_numbers = Vec::new();
     let mut old_lineno = old_start;
@@ -179,7 +180,9 @@ where
             ));
         };
 
-        line_contents.push(super::tabify(content));
+        let display_content = super::tabify(content);
+        raw_contents.push((display_content != content).then(|| content.to_string()));
+        line_contents.push(display_content);
         line_origins.push(origin);
         line_numbers.push((old_ln, new_ln));
     }
@@ -211,6 +214,7 @@ where
             DiffLine {
                 origin,
                 content,
+                raw_content: raw_contents[index].take(),
                 old_lineno,
                 new_lineno,
                 highlighted_spans,
@@ -373,6 +377,28 @@ mod tests {
         assert_eq!(lines[2].content, "++i;");
         assert_eq!(lines[2].new_lineno, Some(2));
         assert_eq!(lines[3].new_lineno, Some(3));
+    }
+
+    #[test]
+    fn preserves_source_tabs_while_normalizing_display_content() {
+        let files = parse("@@ -1 +1 @@\n-\told target\n+\tnew target\n").unwrap();
+        let lines = &files[0].hunks[0].lines;
+
+        assert_eq!(lines[0].content, "    old target");
+        assert_eq!(lines[0].source_content(), "\told target");
+        assert_eq!(lines[0].raw_content.as_deref(), Some("\told target"));
+        assert_eq!(lines[1].content, "    new target");
+        assert_eq!(lines[1].source_content(), "\tnew target");
+        assert_eq!(lines[1].raw_content.as_deref(), Some("\tnew target"));
+    }
+
+    #[test]
+    fn omits_raw_content_when_display_content_is_source_exact() {
+        let files = parse("@@ -1 +1 @@\n-old\n+new\n").unwrap();
+        let added = &files[0].hunks[0].lines[1];
+
+        assert_eq!(added.source_content(), "new");
+        assert_eq!(added.raw_content, None);
     }
 
     #[test]

@@ -147,17 +147,45 @@ impl SyntaxHighlighter {
         cmark::highlight(self, content)
     }
 
-    /// Highlight the contents of a fenced Markdown code block using its info
-    /// string (for example `sql` in <code>```sql</code>).
-    pub(crate) fn highlight_code_block(
+    /// Highlight a Markdown comment body, using `source_path` for GitHub
+    /// suggestion fences. The Markdown source is never changed: the path only
+    /// selects the syntax used for the fenced body.
+    pub(crate) fn highlight_markdown_body_with_path(
+        &self,
+        content: &str,
+        source_path: Option<&Path>,
+    ) -> HighlightedLines {
+        cmark::highlight_with_path(self, content, source_path)
+    }
+
+    /// Highlight a Markdown fenced block. `suggestion` fences use the reviewed
+    /// file's syntax when it is known; ordinary explicit language fences win.
+    pub(crate) fn highlight_markdown_code_block(
         &self,
         language: &str,
         lines: &[String],
+        source_path: Option<&Path>,
     ) -> HighlightedLines {
-        let Some(syntax) = self.syntax_set.find_syntax_by_token(language) else {
+        let Some(syntax) = self.markdown_code_syntax(language, source_path) else {
             return vec![None; lines.len()];
         };
         self.highlight_lines_with(syntax, lines)
+    }
+
+    /// Select syntax for a Markdown fence without changing its source token.
+    /// GitHub accepts range variants such as `suggestion:-1+2`; those are
+    /// still suggestions and therefore use the reviewed file's syntax.
+    pub(crate) fn markdown_code_syntax(
+        &self,
+        language: &str,
+        source_path: Option<&Path>,
+    ) -> Option<&syntect::parsing::SyntaxReference> {
+        let token = language.split_whitespace().next().unwrap_or("");
+        if token == "suggestion" || token.starts_with("suggestion:") {
+            source_path.and_then(|path| self.get_syntax(path))
+        } else {
+            self.syntax_set.find_syntax_by_token(token)
+        }
     }
 
     /// Run syntect line-by-line against a resolved syntax, converting to

@@ -134,6 +134,7 @@ Shown below the file tree when local comments or visible remote PR threads exist
 | `r` | Toggle file reviewed |
 | `R` | Toggle hunk reviewed |
 | `c` | Add line comment (or file comment if not on a diff line) |
+| `s` | Add an editable `suggestion` block for the focused source line |
 | `C` | Add file comment |
 | `<leader>c` | Add review comment |
 | `v` / `V` | Enter visual mode for range comments |
@@ -156,7 +157,14 @@ editor back into the blocking behaviour.
 |-----|--------|
 | `j` / `k` | Extend selection down / up |
 | `c` / `Enter` | Create comment for selected range |
+| `s` | Create an editable `suggestion` block for selected contiguous source lines |
 | `Esc` / `v` / `V` | Cancel selection |
+
+Suggestions copy complete source lines into a fenced `suggestion` block. Edit the
+replacement in the comment box, then save it as usual. A suggestion needs one
+contiguous range on one diff side; partial mouse selections still copy complete lines.
+When Markdown rendering is enabled, its body uses the reviewed file's syntax;
+an explicit language fence continues to use that declared language.
 
 ## Comment mode
 
@@ -166,6 +174,7 @@ editor back into the blocking behaviour.
 | `Enter` / `Ctrl-Enter` / `Ctrl-s` | Save comment |
 | `Shift-Enter` / `Ctrl-j` | Insert newline |
 | `←` / `→` | Move cursor |
+| `↑` / `↓` | Move to previous / next text line |
 | `Ctrl-w` / `Alt-Backspace` / `Cmd-Backspace` | Delete word |
 | `Ctrl-u` | Clear line |
 | `Esc` / `Ctrl-c` | Cancel |

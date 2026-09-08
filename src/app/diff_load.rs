@@ -64,6 +64,7 @@ impl App {
             .map(|(i, line)| DiffLine {
                 origin: LineOrigin::Context,
                 content: line.to_string(),
+                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(i as u32 + 1),
                 highlighted_spans: None,

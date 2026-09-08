@@ -19,6 +19,7 @@
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::Style;
+use std::path::Path;
 use syntect::highlighting::{Highlighter, Theme};
 use syntect::parsing::Scope;
 
@@ -82,6 +83,17 @@ impl MarkdownPalette {
 /// index the result by line. Every entry is `Some`: unlike the grammar path
 /// there is no per-line failure mode to report.
 pub(super) fn highlight(hl: &SyntaxHighlighter, content: &str) -> HighlightedLines {
+    highlight_with_path(hl, content, None)
+}
+
+/// Markdown-highlight `content`, using the reviewed file's syntax for a
+/// `suggestion` fence when `source_path` is known. The event ranges still map
+/// directly to the original text, including the fence lines.
+pub(super) fn highlight_with_path(
+    hl: &SyntaxHighlighter,
+    content: &str,
+    source_path: Option<&Path>,
+) -> HighlightedLines {
     let palette = &hl.markdown_palette;
 
     // One style slot per byte of the source. Events arrive in document order,
@@ -124,9 +136,8 @@ pub(super) fn highlight(hl: &SyntaxHighlighter, content: &str) -> HighlightedLin
                     CodeBlockKind::Fenced(lang) => lang.split_whitespace().next().unwrap_or(""),
                     CodeBlockKind::Indented => "",
                 };
-                code_block = (!token.is_empty())
-                    .then(|| hl.syntax_set.find_syntax_by_token(token))
-                    .flatten()
+                code_block = hl
+                    .markdown_code_syntax(token, source_path)
                     .map(|syntax| syntect::easy::HighlightLines::new(syntax, &hl.theme));
             }
             Event::End(TagEnd::CodeBlock) => code_block = None,
@@ -319,6 +330,60 @@ mod tests {
             keyword.0.fg, plain.0.fg,
             "syntect should colour the rust keyword"
         );
+    }
+
+    #[test]
+    fn suggestion_fence_uses_rust_source_path_syntax() {
+        let hl = highlighter();
+        let suggestion = "```suggestion\nfn main() { println!(\"ok\"); }\n```";
+        let explicit = "```rust\nfn main() { println!(\"ok\"); }\n```";
+
+        let inferred = highlight_with_path(&hl, suggestion, Some(Path::new("src/main.rs")));
+        let declared = highlight(&hl, explicit);
+
+        assert_eq!(inferred[1], declared[1]);
+        assert_eq!(line_text(&inferred[1]), "fn main() { println!(\"ok\"); }");
+    }
+
+    #[test]
+    fn suggestion_range_fence_uses_python_source_path_syntax() {
+        let hl = highlighter();
+        let suggestion = "```suggestion:-1+2\ndef answer():\n    return 42\n```";
+        let explicit = "```python\ndef answer():\n    return 42\n```";
+
+        let inferred = highlight_with_path(&hl, suggestion, Some(Path::new("answer.py")));
+        let declared = highlight(&hl, explicit);
+
+        assert_eq!(inferred[1], declared[1]);
+        assert_eq!(inferred[2], declared[2]);
+    }
+
+    #[test]
+    fn explicit_language_fence_is_not_overridden_by_source_path() {
+        let hl = highlighter();
+        let body = "```rust\nfn main() {}\n```";
+
+        assert_eq!(
+            highlight_with_path(&hl, body, Some(Path::new("script.py"))),
+            highlight(&hl, body)
+        );
+    }
+
+    #[test]
+    fn suggestion_path_fallbacks_preserve_the_original_markdown() {
+        let hl = highlighter();
+        let body = "````suggestion:-2+3\n\t@echo $@\n````";
+
+        for path in [
+            None,
+            Some(Path::new("unknown.extension")),
+            Some(Path::new("Makefile")),
+        ] {
+            let out = highlight_with_path(&hl, body, path);
+            let rendered: String = out.iter().map(line_text).collect::<Vec<_>>().join("\n");
+            assert_eq!(rendered, body);
+        }
+        assert!(hl.get_syntax(Path::new("Makefile")).is_some());
     }
 
     /// Multi-line constructs need document-wide state: a fenced block's second
