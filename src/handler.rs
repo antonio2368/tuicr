@@ -1182,10 +1182,11 @@ fn select_pr_commit_scope(app: &mut App, scope: PrCommitScope) {
 
     if app.commit_selection_range != Some(range) {
         app.commit_selection_range = Some(range);
-        if let Err(e) = app.reload_inline_selection_for_source() {
-            app.set_error(format!("Failed to load diff: {e}"));
-            return;
-        }
+        // Commands are one-shot choices, unlike repeated selector keys, so
+        // apply them immediately instead of waiting for the input debounce.
+        app.pr_range_reload_due_at = None;
+        app.persist_pr_commit_selection_range();
+        app.reload_pr_inline_selection();
     } else {
         // The range may have come from a persisted session. An explicit scope
         // command is still a user choice, so retain it even when already active.

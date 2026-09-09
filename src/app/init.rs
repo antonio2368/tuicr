@@ -603,6 +603,7 @@ impl App {
             pr_last_reviewed_commit_index: None,
             pr_range_reload_state: None,
             pr_range_reload_rx: None,
+            pr_range_reload_due_at: None,
             show_commit_selector: false,
             commit_order: CommitOrder::default(),
             commit_selection_start: CommitSelectionStart::default(),

@@ -50,6 +50,45 @@ pub(crate) fn run_git_diff(root: &Path, diff_args: &[&str]) -> Result<Vec<FilePa
     parse_raw_patch_output(&output.stdout)
 }
 
+/// Compare a PR commit range without including later target-branch changes.
+/// An individually selected merge commit uses Git's remerge diff, which shows
+/// only manual conflict resolution. Other ranges use merge-base semantics.
+pub(crate) fn run_git_pr_range_diff(root: &Path, start: &str, end: &str) -> Result<Vec<FilePatch>> {
+    let parents = Command::new("git")
+        .current_dir(root)
+        .args(["rev-list", "--parents", "-n", "1", end])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let parent_ids: Vec<&str> = parents.split_whitespace().skip(1).collect();
+
+    if parent_ids.len() > 1 && parent_ids[0] == start {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args([
+                "show",
+                "--remerge-diff",
+                "--format=",
+                "--no-ext-diff",
+                "--raw",
+                "-z",
+                "--patch",
+                "--binary",
+                end,
+            ])
+            .output()
+            .map_err(|error| TuicrError::VcsCommand(format!("Failed to run git: {error}")))?;
+        if output.status.success() {
+            return parse_raw_patch_output(&output.stdout);
+        }
+    }
+
+    let range = format!("{start}...{end}");
+    run_git_diff(root, &[range.as_str()])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileMetadata {
     pub old_path: Option<PathBuf>,

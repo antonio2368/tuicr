@@ -15,7 +15,7 @@ use crate::model::{DiffLine, FilePatch};
 use crate::process::{
     CommandOutputError, CommandOutputErrorKind, run_command_output, run_command_output_with_stdin,
 };
-use crate::vcs::git::raw::{FileMetadata, pair_metadata_with_patch, run_git_diff};
+use crate::vcs::git::raw::{FileMetadata, pair_metadata_with_patch, run_git_pr_range_diff};
 use crate::vcs::slice_context_lines;
 
 use super::models::{GhCompare, GhPrCommit, GhPullRequestFile, GhPullRequestSummary};
@@ -157,7 +157,7 @@ fn read_blob_with_repo(repo_root: &Path, sha: &str, path: &Path) -> Option<Strin
 }
 
 /// Return `Some(diff)` when both `start_sha` and `end_sha` are present in
-/// the local checkout at `repo_root`, by running `git diff <start>..<end>`.
+/// the local checkout at `repo_root`, using merge-base or remerge semantics.
 /// Returns `None` when the checkout is missing either SHA or the command
 /// fails — callers fall back to the forge in that case.
 fn local_range_diff(repo_root: &Path, start_sha: &str, end_sha: &str) -> Option<Vec<FilePatch>> {
@@ -171,8 +171,7 @@ fn local_range_diff(repo_root: &Path, start_sha: &str, end_sha: &str) -> Option<
             return None;
         }
     }
-    let range = format!("{start_sha}..{end_sha}");
-    run_git_diff(repo_root, &[range.as_str()]).ok()
+    run_git_pr_range_diff(repo_root, start_sha, end_sha).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -452,6 +451,7 @@ where
             .into_iter()
             .map(GhPullRequestFile::into_metadata)
             .collect::<Result<Vec<_>>>()?;
+        let metadata_count = metadata.len();
 
         let mut args = vec![
             "api".to_string(),
@@ -464,7 +464,16 @@ where
         }
         args.push(endpoint);
         let patch = self.run_gh(args, &pr.repository.host)?;
-        pair_metadata_with_patch(metadata, patch.as_bytes())
+        pair_metadata_with_patch(metadata, patch.as_bytes()).map_err(|error| {
+            if metadata_count == 300 {
+                TuicrError::Forge(
+                    "GitHub's compare API truncated range metadata at 300 files; fetch the PR commits into the local checkout and retry"
+                        .into(),
+                )
+            } else {
+                error
+            }
+        })
     }
 
     fn list_review_threads(&self, pr: &PullRequestDetails) -> Result<Vec<RemoteReviewThread>> {
@@ -1150,9 +1159,28 @@ index 1111111..2222222 100644
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::process::Command;
 
     use super::*;
     use crate::forge::traits::ForgeBackend;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .expect("failed to run git");
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("git output should be UTF-8")
+            .trim()
+            .to_string()
+    }
 
     const PR_LIST_JSON: &str = r##"
 [
@@ -2087,6 +2115,71 @@ Match host github-work
             })
             .expect("expected a compare api call");
         assert!(compare_call.contains(&"Accept: application/vnd.github.diff".to_string()));
+    }
+
+    #[test]
+    fn local_range_diff_should_exclude_target_merges_and_worktree_changes() {
+        // given — the target branch advanced after the PR diverged
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        git(root, &["config", "user.name", "Tuicr Test"]);
+        git(root, &["config", "user.email", "tuicr@example.test"]);
+
+        fs::write(root.join("common.txt"), "common\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "common base"]);
+        let merge_base = git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("target-only.txt"), "target\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "target branch change"]);
+        let target_tip = git(root, &["rev-parse", "HEAD"]);
+
+        git(root, &["switch", "--quiet", "--detach", &merge_base]);
+        fs::write(root.join("pr-only.txt"), "pull request\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "pull request change"]);
+        let first_pr_commit = git(root, &["rev-parse", "HEAD"]);
+
+        git(root, &["merge", "--quiet", "--no-edit", &target_tip]);
+        let target_merge = git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("pr-after-merge.txt"), "after merge\n").unwrap();
+        git(root, &["add", "."]);
+        git(
+            root,
+            &["commit", "--quiet", "-m", "change after target merge"],
+        );
+        let pr_tip = git(root, &["rev-parse", "HEAD"]);
+
+        // Local staged, unstaged, and untracked changes must not affect a
+        // comparison between committed trees.
+        fs::write(root.join("common.txt"), "unstaged\n").unwrap();
+        fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        git(root, &["add", "staged.txt"]);
+        fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+
+        // when
+        let oldest_diff = local_range_diff(root, &target_tip, &first_pr_commit).unwrap();
+        let merge_diff =
+            local_range_diff(root, &first_pr_commit, &target_merge).expect("merge-only range diff");
+        let post_merge_diff = local_range_diff(root, &target_merge, &pr_tip).unwrap();
+
+        // then — the target-only commit is absent from the oldest PR commit,
+        // a clean target merge contributes no PR changes, and the commit after
+        // it contains only its own PR-side change.
+        assert_eq!(oldest_diff.len(), 1);
+        assert_eq!(
+            oldest_diff[0].new_path.as_deref(),
+            Some(Path::new("pr-only.txt"))
+        );
+        assert!(merge_diff.is_empty());
+        assert_eq!(post_merge_diff.len(), 1);
+        assert_eq!(
+            post_merge_diff[0].new_path.as_deref(),
+            Some(Path::new("pr-after-merge.txt"))
+        );
     }
 
     #[test]

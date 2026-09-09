@@ -543,11 +543,12 @@ pub trait ForgeBackend {
     ) -> Result<PullRequestReviewMetadata> {
         Ok(PullRequestReviewMetadata::default())
     }
-    /// Fetch the cumulative diff between two commit SHAs that both belong to
-    /// `pr`. `start_sha` is the *parent* of the first commit in the
-    /// subrange; `end_sha` is the last commit. Implementations may use a
-    /// local checkout when both SHAs are present locally, but the source of
-    /// truth is the forge.
+    /// Fetch the cumulative diff between two commit SHAs. `start_sha` is the
+    /// commit before the subrange, or the PR's current base SHA when the
+    /// subrange starts with the first PR commit; `end_sha` is the last commit.
+    /// Implementations exclude changes already present on the target branch
+    /// where the forge supports it. They may use a local checkout when all
+    /// relevant SHAs are present locally, but the source of truth is the forge.
     fn get_pull_request_commit_range_diff(
         &self,
         pr: &PullRequestDetails,

@@ -1380,6 +1380,10 @@ pub struct App {
     pub pr_range_reload_state: Option<PrRangeReloadRequest>,
     /// Background-thread channel for the active range re-fetch.
     pub pr_range_reload_rx: Option<std::sync::mpsc::Receiver<PrRangeReloadEvent>>,
+    /// Deadline for launching the PR range selected most recently. Rapid
+    /// selector input replaces this deadline so only the final range is
+    /// persisted and fetched.
+    pub pr_range_reload_due_at: Option<Instant>,
     /// Whether the inline commit selector panel is visible
     pub show_commit_selector: bool,
     /// Display order for the inline commit selector (presentation only).

@@ -1,5 +1,7 @@
 use super::*;
 
+const PR_RANGE_RELOAD_DEBOUNCE: Duration = Duration::from_millis(150);
+
 impl App {
     /// Re-enter PR mode after we've already opened a PR via the selector.
     /// Used by the selector → PR open path and by `:reload` in PR mode.
@@ -56,7 +58,11 @@ impl App {
         self.review_commits.clear();
         self.pr_commits.clear();
         self.pr_last_reviewed_commit_index = None;
+        self.pr_range_reload_state = None;
+        self.pr_range_reload_rx = None;
+        self.pr_range_reload_due_at = None;
         self.show_commit_selector = false;
+        self.commit_diff_cache.clear();
         self.range_diff_files = None;
         self.saved_inline_selection = None;
         self.diff_state = DiffState::default();
@@ -206,11 +212,13 @@ impl App {
         let _ = self.save_current_session_merging_external();
     }
 
-    /// Resolve the active inline selection (PR mode) to (start_sha,
-    /// end_sha). `start_sha` is the parent of the *oldest* selected
-    /// commit; `end_sha` is the *newest*. Because `pr_commits` is stored
-    /// newest-first, the oldest selected commit is at `range.1` and the
-    /// newest at `range.0`.
+    /// Resolve the active inline selection (PR mode) to (base_candidate_sha,
+    /// end_sha). The base candidate is the commit before the oldest selected
+    /// commit, or the PR's current base when the selection includes the first
+    /// PR commit. Local forge backends apply merge-base semantics and use a
+    /// remerge diff for an individually selected merge commit. Because
+    /// `pr_commits` is stored newest-first, the oldest selected commit is at
+    /// `range.1` and the newest at `range.0`.
     ///
     /// Returns `None` outside PR mode, when the selection is empty, or
     /// when the resolved parent isn't available — in that case the
@@ -225,15 +233,16 @@ impl App {
         }
         // Newest-first: `end_idx` is the oldest, `start_idx` is the newest.
         let newest = self.pr_commits.get(start_idx)?;
-        // Parent of the oldest selected commit. If the oldest selected commit
-        // is the PR's first commit (oldest commit overall, at the bottom of
-        // the list), its parent is the PR's base SHA.
-        let parent_sha = if end_idx + 1 < self.pr_commits.len() {
+        // Boundary before the oldest selected commit. If the selection starts
+        // with the PR's first commit, use the current PR base as a merge-base
+        // candidate; local forge backends apply merge-base semantics so later
+        // target changes are excluded.
+        let base_candidate_sha = if end_idx + 1 < self.pr_commits.len() {
             self.pr_commits[end_idx + 1].oid.clone()
         } else {
             pr.base_sha.clone()
         };
-        Some((parent_sha, newest.oid.clone()))
+        Some((base_candidate_sha, newest.oid.clone()))
     }
 
     /// Reload the PR diff for the currently selected inline commit
@@ -249,6 +258,11 @@ impl App {
         };
         let total = self.pr_commits.len();
         if total == 0 {
+            return;
+        }
+
+        if let Some(files) = self.commit_diff_cache.get(&range).cloned() {
+            self.apply_cached_pr_diff(files);
             return;
         }
 
@@ -269,6 +283,10 @@ impl App {
         let Some(files) = self.range_diff_files.clone() else {
             return;
         };
+        self.apply_cached_pr_diff(files);
+    }
+
+    fn apply_cached_pr_diff(&mut self, files: Vec<DiffFile>) {
         let anchor = self.capture_pr_cursor_anchor();
         self.diff_files = files;
         self.clear_expanded_gaps();
@@ -281,6 +299,33 @@ impl App {
         if let Some(anchor) = anchor {
             self.restore_pr_cursor_to_anchor(&anchor);
         }
+    }
+
+    /// Delay a PR range reload until commit-selection input pauses. Updating
+    /// the selected rows remains immediate, while superseded range workers
+    /// and their receivers are invalidated before they can update the view.
+    pub fn schedule_pr_inline_selection_reload(&mut self) {
+        self.pr_range_reload_state = None;
+        self.pr_range_reload_rx = None;
+        self.pr_range_reload_due_at = Some(Instant::now() + PR_RANGE_RELOAD_DEBOUNCE);
+    }
+
+    /// Launch a debounced PR range reload when its deadline arrives. Returns
+    /// true when visible loading state or an error message may have changed.
+    pub fn poll_pr_range_reload_debounce(&mut self) -> bool {
+        let Some(due_at) = self.pr_range_reload_due_at else {
+            return false;
+        };
+        if Instant::now() < due_at {
+            return false;
+        }
+        self.pr_range_reload_due_at = None;
+        if !matches!(self.diff_source, DiffSource::PullRequest(_)) {
+            return false;
+        }
+        self.persist_pr_commit_selection_range();
+        self.reload_pr_inline_selection();
+        true
     }
 
     /// Kick off a background fetch of `compare/<start>...<end>` and apply
@@ -427,6 +472,7 @@ impl App {
             Err(e) => return Err(e),
         };
 
+        self.commit_diff_cache.insert(request.range, parsed.clone());
         self.diff_files = parsed;
         self.clear_expanded_gaps();
         // Range diffs can hide hunks that are still reviewed in the broader

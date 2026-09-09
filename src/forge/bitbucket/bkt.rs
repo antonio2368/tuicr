@@ -27,7 +27,7 @@ use crate::forge::traits::{
 };
 use crate::model::{DiffLine, FilePatch};
 use crate::process::{CommandOutputError, CommandOutputErrorKind, run_command_output};
-use crate::vcs::git::raw::{pair_metadata_with_patch, run_git_diff};
+use crate::vcs::git::raw::{pair_metadata_with_patch, run_git_pr_range_diff};
 use crate::vcs::slice_context_lines;
 
 use super::models::{
@@ -108,7 +108,7 @@ fn read_blob_with_repo(repo_root: &Path, sha: &str, path: &Path) -> Option<Strin
     .ok()
 }
 
-/// Return `Some(diff)` when both SHAs exist locally, via `git diff <start>..<end>`.
+/// Compare a local PR range with merge-base or remerge semantics.
 fn local_range_diff(repo_root: &Path, start_sha: &str, end_sha: &str) -> Option<Vec<FilePatch>> {
     for sha in [start_sha, end_sha] {
         let exists = run_command_output(
@@ -120,8 +120,7 @@ fn local_range_diff(repo_root: &Path, start_sha: &str, end_sha: &str) -> Option<
             return None;
         }
     }
-    let range = format!("{start_sha}..{end_sha}");
-    run_git_diff(repo_root, &[range.as_str()]).ok()
+    run_git_pr_range_diff(repo_root, start_sha, end_sha).ok()
 }
 
 #[derive(Debug, Clone)]

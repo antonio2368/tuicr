@@ -32,7 +32,7 @@ use crate::forge::traits::{
 };
 use crate::model::{DiffLine, FilePatch};
 use crate::process::{CommandOutputError, CommandOutputErrorKind, run_command_output};
-use crate::vcs::git::raw::run_git_diff;
+use crate::vcs::git::raw::{run_git_diff, run_git_pr_range_diff};
 use crate::vcs::slice_context_lines;
 
 use super::models::{
@@ -529,7 +529,7 @@ impl ForgeBackend for AzureDevOpsBackend {
             .local_checkout
             .as_deref()
             .ok_or_else(missing_checkout)?;
-        local_diff(root, start_sha, end_sha, "..").ok_or_else(|| {
+        run_git_pr_range_diff(root, start_sha, end_sha).map_err(|_| {
             TuicrError::UnsupportedOperation(
                 "Commit-range diff requires both commits in the local checkout for Azure DevOps"
                     .to_string(),

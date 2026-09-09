@@ -991,15 +991,33 @@ fn should_route_pr_inline_selection_reload_through_forge_not_vcs() {
     let result = app.reload_inline_selection_for_source();
 
     // then — the reload succeeds (the VCS path would return
-    // UnsupportedOperation) and takes the forge range-reload route.
+    // UnsupportedOperation) and schedules the forge range-reload route.
     assert!(
         result.is_ok(),
         "PR inline reload must not hit the unsupported VCS path: {result:?}"
     );
     assert!(
-        app.pr_range_reload_state.is_some(),
-        "narrowing a PR review should spawn a forge range reload"
+        app.pr_range_reload_due_at.is_some(),
+        "narrowing a PR review should debounce its forge range reload"
     );
+    assert!(app.pr_range_reload_state.is_none());
+
+    // when — the debounce expires
+    app.pr_range_reload_due_at = Some(Instant::now());
+    assert!(app.poll_pr_range_reload_debounce());
+
+    // then — only now is the forge request launched.
+    assert!(app.pr_range_reload_due_at.is_none());
+    assert!(app.pr_range_reload_state.is_some());
+
+    // when — another selection arrives while that request is active
+    app.cycle_commit_prev();
+    app.reload_inline_selection_for_source().unwrap();
+
+    // then — the old receiver is dropped and only the latest range is queued.
+    assert!(app.pr_range_reload_state.is_none());
+    assert!(app.pr_range_reload_rx.is_none());
+    assert!(app.pr_range_reload_due_at.is_some());
 }
 
 #[test]
@@ -1042,6 +1060,16 @@ fn should_preserve_hunk_marks_hidden_by_pr_range_diff() {
         .unwrap();
 
     assert!(app.session.is_hunk_reviewed(&path, &hidden_key));
+    assert!(app.commit_diff_cache.contains_key(&(1, 1)));
+
+    // Revisiting a parsed subrange restores it without another worker.
+    app.diff_files.clear();
+    app.commit_selection_range = Some((1, 1));
+    app.pr_range_reload_state = None;
+    app.pr_range_reload_rx = None;
+    app.reload_pr_inline_selection();
+    assert!(!app.diff_files.is_empty());
+    assert!(app.pr_range_reload_state.is_none());
 }
 
 #[test]

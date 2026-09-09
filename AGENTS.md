@@ -317,6 +317,10 @@ These are non-obvious things the implementation chain hit. Worth preserving for 
 
 16. **GNU Linux release binaries must stay dynamically linked.** Static glibc binaries can crash when hostname lookup loads a host NSS module (for example Fedora's `libnss_myhostname`). The musl artifacts are the supported static Linux builds. Direct updates must preserve the running binary's GNU/musl target environment when selecting an asset.
 
+17. **PR commit-subset diffs use merge-base and remerge semantics.** The PR's `base_sha` is the current target-branch tip, not necessarily the parent of the PR's oldest commit. Local forge ranges use `git diff <start>...<end>` so later target-branch commits do not appear as reverse changes. When a single selected commit is a merge whose first parent is the range boundary, use `git show --remerge-diff`; a clean target merge contributes no changes, while manual conflict resolutions remain visible. Commit-tree diffs also exclude staged, unstaged, and untracked local changes.
+
+18. **PR commit selection is debounced.** Changing the inline selection updates the rows immediately, invalidates any active range receiver, and schedules persistence plus fetching after input pauses. Do not put synchronous session persistence or a new forge request back on every selector keypress. Parsed PR subranges are cached in `commit_diff_cache` so revisiting a selection does not refetch or re-highlight it.
+
 ### Keeping Docs Updated
 
 When adding user-facing features, update the relevant documentation:
