@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,7 +16,7 @@ use crate::model::{DiffLine, FilePatch};
 use crate::process::{
     CommandOutputError, CommandOutputErrorKind, run_command_output, run_command_output_with_stdin,
 };
-use crate::vcs::git::raw::{FileMetadata, pair_metadata_with_patch, run_git_pr_range_diff};
+use crate::vcs::git::raw::{FileMetadata, pair_metadata_with_patch, parse_raw_patch_output};
 use crate::vcs::slice_context_lines;
 
 use super::models::{GhCompare, GhPrCommit, GhPullRequestFile, GhPullRequestSummary};
@@ -156,22 +157,105 @@ fn read_blob_with_repo(repo_root: &Path, sha: &str, path: &Path) -> Option<Strin
     }
 }
 
-/// Return `Some(diff)` when both `start_sha` and `end_sha` are present in
-/// the local checkout at `repo_root`, using merge-base or remerge semantics.
-/// Returns `None` when the checkout is missing either SHA or the command
-/// fails — callers fall back to the forge in that case.
-fn local_range_diff(repo_root: &Path, start_sha: &str, end_sha: &str) -> Option<Vec<FilePatch>> {
-    for sha in [start_sha, end_sha] {
+/// Return `None` when one of the required commits is not in the local object
+/// database. Otherwise, normalize both PR endpoints onto the same current
+/// target commit and diff the resulting synthetic trees. Git writes temporary
+/// merge objects into an isolated object database, never into the checkout.
+fn local_range_diff(
+    repo_root: &Path,
+    base_sha: &str,
+    start_sha: &str,
+    end_sha: &str,
+) -> Result<Option<Vec<FilePatch>>> {
+    for sha in [base_sha, start_sha, end_sha] {
+        let commit = format!("{sha}^{{commit}}");
         let exists = run_command_output(
             "git",
             Some(repo_root),
-            ["cat-file", "-e", sha].iter().map(|s| OsStr::new(*s)),
+            ["cat-file", "-e", commit.as_str()]
+                .iter()
+                .map(|s| OsStr::new(*s)),
         );
         if exists.is_err() {
-            return None;
+            return Ok(None);
         }
     }
-    run_git_pr_range_diff(repo_root, start_sha, end_sha).ok()
+
+    let common_dir = run_command_output(
+        "git",
+        Some(repo_root),
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+            .iter()
+            .map(|s| OsStr::new(*s)),
+    )
+    .map_err(|error| TuicrError::VcsCommand(error.stderr))?;
+    let source_objects = PathBuf::from(common_dir.trim()).join("objects");
+    let temporary = tempfile::Builder::new()
+        .prefix("tuicr-github-range-")
+        .tempdir()?;
+    let temporary_objects = temporary.path().join("objects");
+    fs::create_dir(&temporary_objects)?;
+    let alternates = std::env::join_paths([source_objects]).map_err(|error| {
+        TuicrError::VcsCommand(format!("Failed to configure Git object directory: {error}"))
+    })?;
+
+    let merge_tree = |endpoint: &str| -> Result<String> {
+        let output = Command::new("git")
+            .current_dir(repo_root)
+            .env("GIT_OBJECT_DIRECTORY", &temporary_objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates)
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                endpoint,
+                base_sha,
+            ])
+            .output()
+            .map_err(|error| TuicrError::VcsCommand(format!("Failed to run git: {error}")))?;
+        let tree = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let valid_tree_id = matches!(tree.len(), 40 | 64)
+            && tree.chars().all(|character| character.is_ascii_hexdigit());
+        if !valid_tree_id {
+            let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(TuicrError::VcsCommand(if message.is_empty() {
+                "git merge-tree did not produce a tree".into()
+            } else {
+                message
+            }));
+        }
+        Ok(tree)
+    };
+
+    let old_tree = merge_tree(start_sha)?;
+    let new_tree = merge_tree(end_sha)?;
+    let output = Command::new("git")
+        .current_dir(repo_root)
+        .env("GIT_OBJECT_DIRECTORY", &temporary_objects)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates)
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--raw",
+            "-z",
+            "--patch",
+            "--binary",
+            old_tree.as_str(),
+            new_tree.as_str(),
+        ])
+        .output()
+        .map_err(|error| TuicrError::VcsCommand(format!("Failed to run git: {error}")))?;
+    if !output.status.success() {
+        return Err(TuicrError::VcsCommand(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    parse_raw_patch_output(&output.stdout).map(Some)
 }
 
 #[derive(Debug, Clone)]
@@ -421,15 +505,17 @@ where
         start_sha: &str,
         end_sha: &str,
     ) -> Result<Vec<FilePatch>> {
-        // Fast path: when both SHAs live in the local checkout, `git diff`
-        // gives us the cumulative diff in O(local-IO) without round-tripping
-        // through GitHub. The PR diff text is the source of truth, but the
-        // forge produces equivalent output for the same two SHAs, so this
-        // is a safe optimization.
-        if let Some(root) = self.local_checkout.as_deref()
-            && let Some(diff) = local_range_diff(root, start_sha, end_sha)
-        {
-            return Ok(diff);
+        // GitHub's PR changes view compares PR contributions, not the raw
+        // commit trees. Normalize both endpoints onto the captured current
+        // base so target-branch merges do not appear in the selected range.
+        if let Some(root) = self.local_checkout.as_deref() {
+            if let Some(diff) = local_range_diff(root, &pr.base_sha, start_sha, end_sha)? {
+                return Ok(diff);
+            }
+            return Err(TuicrError::Forge(
+                "The local checkout is missing commits required for this GitHub PR range; fetch the PR head and base branch, then retry"
+                    .into(),
+            ));
         }
 
         // The JSON response provides authoritative file metadata; a second
@@ -2118,6 +2204,41 @@ Match host github-work
     }
 
     #[test]
+    fn should_not_fall_back_to_compare_when_local_pr_commits_are_missing() {
+        // given
+        let runner = FakeGhRunner::default();
+        let mut backend = GitHubGhBackend::with_runner(Some(repo()), runner);
+        let details = backend
+            .get_pull_request(parse_pull_request_target("125").unwrap())
+            .unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "--quiet"]);
+        backend.set_local_checkout(Some(dir.path().to_path_buf()));
+
+        // when
+        let error = backend
+            .get_pull_request_commit_range_diff(&details, "baseaaa", "headbbb")
+            .unwrap_err();
+
+        // then — a generic compare can include target-branch merges, so tell
+        // the user to fetch instead of silently displaying the wrong range.
+        assert!(
+            error
+                .to_string()
+                .contains("fetch the PR head and base branch")
+        );
+        assert!(
+            !backend
+                .runner
+                .calls
+                .borrow()
+                .iter()
+                .flatten()
+                .any(|argument| argument.contains("/compare/"))
+        );
+    }
+
+    #[test]
     fn local_range_diff_should_exclude_target_merges_and_worktree_changes() {
         // given — the target branch advanced after the PR diverged
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2153,18 +2274,55 @@ Match host github-work
         );
         let pr_tip = git(root, &["rev-parse", "HEAD"]);
 
+        git(root, &["switch", "--quiet", "--detach", &target_tip]);
+        fs::write(root.join("later-target-only.txt"), "later target\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "later target change"]);
+        let current_target_tip = git(root, &["rev-parse", "HEAD"]);
+
+        git(root, &["switch", "--quiet", "--detach", &pr_tip]);
+        git(
+            root,
+            &["merge", "--quiet", "--no-edit", &current_target_tip],
+        );
+        let latest_target_merge = git(root, &["rev-parse", "HEAD"]);
+
         // Local staged, unstaged, and untracked changes must not affect a
         // comparison between committed trees.
         fs::write(root.join("common.txt"), "unstaged\n").unwrap();
         fs::write(root.join("staged.txt"), "staged\n").unwrap();
         git(root, &["add", "staged.txt"]);
         fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+        let objects_before = git(root, &["count-objects", "-v"]);
 
         // when
-        let oldest_diff = local_range_diff(root, &target_tip, &first_pr_commit).unwrap();
+        let oldest_diff = local_range_diff(
+            root,
+            &current_target_tip,
+            &current_target_tip,
+            &first_pr_commit,
+        )
+        .unwrap()
+        .unwrap();
         let merge_diff =
-            local_range_diff(root, &first_pr_commit, &target_merge).expect("merge-only range diff");
-        let post_merge_diff = local_range_diff(root, &target_merge, &pr_tip).unwrap();
+            local_range_diff(root, &current_target_tip, &first_pr_commit, &target_merge)
+                .expect("merge-only range diff")
+                .expect("commits should exist");
+        let post_merge_diff = local_range_diff(root, &current_target_tip, &target_merge, &pr_tip)
+            .unwrap()
+            .unwrap();
+        let between_target_merges = local_range_diff(
+            root,
+            &current_target_tip,
+            &target_merge,
+            &latest_target_merge,
+        )
+        .unwrap()
+        .unwrap();
+        let latest_merge_diff =
+            local_range_diff(root, &current_target_tip, &pr_tip, &latest_target_merge)
+                .unwrap()
+                .unwrap();
 
         // then — the target-only commit is absent from the oldest PR commit,
         // a clean target merge contributes no PR changes, and the commit after
@@ -2180,6 +2338,76 @@ Match host github-work
             post_merge_diff[0].new_path.as_deref(),
             Some(Path::new("pr-after-merge.txt"))
         );
+        assert_eq!(between_target_merges.len(), 1);
+        assert_eq!(
+            between_target_merges[0].new_path.as_deref(),
+            Some(Path::new("pr-after-merge.txt"))
+        );
+        assert!(latest_merge_diff.is_empty());
+        assert_eq!(git(root, &["count-objects", "-v"]), objects_before);
+    }
+
+    #[test]
+    fn local_range_diff_should_keep_merge_conflict_resolution() {
+        // given — both sides change the same line before the target is merged
+        // into the PR and the PR author resolves the conflict manually.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        git(root, &["config", "user.name", "Tuicr Test"]);
+        git(root, &["config", "user.email", "tuicr@example.test"]);
+
+        fs::write(root.join("conflict.txt"), "base\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "common base"]);
+        let common = git(root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("conflict.txt"), "target\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "target change"]);
+        let target_tip = git(root, &["rev-parse", "HEAD"]);
+
+        git(root, &["switch", "--quiet", "--detach", &common]);
+        fs::write(root.join("conflict.txt"), "pull request\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "pull request change"]);
+        let pr_tip = git(root, &["rev-parse", "HEAD"]);
+
+        let merge = Command::new("git")
+            .current_dir(root)
+            .args(["merge", "--quiet", "--no-edit", &target_tip])
+            .output()
+            .expect("failed to run git merge");
+        assert!(!merge.status.success(), "merge should conflict");
+        fs::write(root.join("conflict.txt"), "resolved by PR\n").unwrap();
+        git(root, &["add", "conflict.txt"]);
+        git(root, &["commit", "--quiet", "--no-edit"]);
+        let resolved_merge = git(root, &["rev-parse", "HEAD"]);
+        let objects_before = git(root, &["count-objects", "-v"]);
+
+        // when
+        let diff = local_range_diff(root, &target_tip, &pr_tip, &resolved_merge)
+            .unwrap()
+            .unwrap();
+
+        // then — target-only content is not presented as the change, while
+        // the resolution performed by the PR author remains reviewable.
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].new_path.as_deref(), Some(Path::new("conflict.txt")));
+        assert!(diff[0].patch.contains("resolved by PR"));
+        assert_eq!(git(root, &["count-objects", "-v"]), objects_before);
+    }
+
+    #[test]
+    fn local_range_diff_should_report_missing_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+
+        let result =
+            local_range_diff(root, &"a".repeat(40), &"b".repeat(40), &"c".repeat(40)).unwrap();
+
+        assert!(result.is_none());
     }
 
     #[test]
