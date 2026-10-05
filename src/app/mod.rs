@@ -12,7 +12,7 @@ use crate::error::{Result, TuicrError};
 use crate::forge::context::{ContextProvider, ForgeContextProvider, VcsContextProvider};
 use crate::forge::selector::PullRequestsTab;
 use crate::forge::traits::{ForgeBackend, ForgeRepository};
-use crate::model::review::FileReview;
+use crate::model::review::{CommentLocation, FileReview};
 use crate::model::{
     ClearScope, Comment, CommentType, DiffFile, DiffHunk, DiffLine, FileStatus, LineOrigin,
     LineRange, LineSide, ReviewSession, SessionDiffSource,
@@ -38,8 +38,9 @@ pub const GAP_EXPAND_BATCH: usize = 20;
 
 /// Create a forge backend for the given repository.
 /// Routes to the GitHub backend (via `gh`), the GitLab backend (via `glab`),
-/// the Bitbucket Cloud backend (via `bkt`), or the Azure DevOps backend (via
-/// `az`) based on `repo.kind`.
+/// the Gitea backend (via `tea`), the Bitbucket Cloud backend (via `bkt`),
+/// the Azure DevOps backend (via `az`), or the Gerrit backend (REST, no CLI)
+/// based on `repo.kind`.
 fn create_forge_backend(
     repo: &ForgeRepository,
     local_checkout: Option<PathBuf>,
@@ -61,6 +62,15 @@ fn create_forge_backend(
             use crate::forge::gitlab::GitLabGlabBackend;
             Box::new(GitLabGlabBackend::new(Some(repo.clone())).with_local_checkout(local_checkout))
         }
+        ForgeKind::Gitea => {
+            use crate::forge::gitea::GiteaTeaBackend;
+            Box::new(
+                GiteaTeaBackend::new(Some(repo.clone()))
+                    .with_local_checkout(local_checkout)
+                    .with_pr_checks(show_pr_checks)
+                    .with_pr_comments(show_pr_comments),
+            )
+        }
         ForgeKind::Bitbucket => {
             use crate::forge::bitbucket::BitbucketBktBackend;
             Box::new(
@@ -72,6 +82,10 @@ fn create_forge_backend(
             Box::new(
                 AzureDevOpsBackend::new(Some(repo.clone())).with_local_checkout(local_checkout),
             )
+        }
+        ForgeKind::Gerrit => {
+            use crate::forge::gerrit::GerritBackend;
+            Box::new(GerritBackend::new(Some(repo.clone())).with_local_checkout(local_checkout))
         }
     }
 }
@@ -138,6 +152,7 @@ fn profile_unit_result(result: &Result<()>) -> String {
 pub enum FileTreeItem {
     Directory {
         path: String,
+        label: String,
         depth: usize,
         expanded: bool,
     },
@@ -331,7 +346,11 @@ pub enum AnnotatedLine {
     /// A read-only line of a rendered remote review thread. Cursor cannot
     /// edit or reply to these in v1; the annotation is informational so
     /// hit-testing and scroll math stay correct.
-    RemoteThreadLine { thread_idx: usize },
+    RemoteThreadLine {
+        thread_idx: usize,
+        /// The root comment or reply whose rendered box row this is.
+        comment_idx: usize,
+    },
     /// Binary or empty file indicator
     BinaryOrEmpty { file_idx: usize },
     /// Spacing between files
@@ -575,6 +594,10 @@ pub enum InputMode {
     /// no `SubmitConfirm` follows (resolver still runs if any comment is
     /// unmappable).
     SubmitActionPicker,
+    /// Runtime theme picker opened by `:theme`. Navigating the list applies
+    /// a live preview immediately; `/` opens a filter draft the same way the
+    /// file tree's `i`/`e`/`/` prompts work.
+    ThemePicker,
 }
 
 /// CommandCompletionState keeps one Tab-completion run anchored to the text
@@ -747,12 +770,12 @@ pub enum FocusedPanel {
 
 /// Active tab in the review target selector.
 ///
-/// The selector internally still goes through `InputMode::CommitSelect`,
-/// but it shows two tabs to the user.
+/// The selector internally still goes through `InputMode::CommitSelect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetTab {
     Local,
     PullRequests,
+    Sessions,
 }
 
 /// Background-thread events that the PR tab consumes through `pr_load_rx`.
@@ -1095,6 +1118,7 @@ pub struct App {
     pub diff_files: Vec<DiffFile>,
     pub diff_source: DiffSource,
     pub pending_editor_target: Option<EditorTarget>,
+    pub editor_override: Option<String>,
     /// Windowed editors that have not exited yet; polled by
     /// `poll_editor_launches`.
     pub(crate) editor_launches: Vec<EditorLaunch>,
@@ -1121,6 +1145,8 @@ pub struct App {
     pub summary_state: SummaryState,
     /// File-tree include/exclude filters and `/` search.
     pub file_filter: FileTreeFilter,
+    /// Runtime `:theme` picker state.
+    pub theme_picker: ThemePickerState,
     pub command_buffer: String,
     pub(crate) command_completion: Option<CommandCompletionState>,
     pub(crate) command_return_mode: InputMode,
@@ -1140,6 +1166,8 @@ pub struct App {
     pub comment_preferred_column: Option<usize>,
     /// Config `comment_vim`: vim modal editing in the comment box.
     pub comment_vim_enabled: bool,
+    /// Config `q_quits`: restore bare `q` as a quit key in review modes.
+    pub q_quits: bool,
     /// Spaces inserted by Tab while typing in the vim comment box (config
     /// `comment_tab_width`, default 4).
     pub comment_tab_width: usize,
@@ -1185,9 +1213,9 @@ pub struct App {
     pub target_tab: TargetTab,
     /// GitHub forge repository used for all PR operations. Initially set
     /// from the local `origin` remote; replaced with the canonical (parent)
-    /// repository on first PR-tab entry, or pre-empted by `--repo-url`.
+    /// repository on first PR-tab entry, or pre-empted by an explicit override.
     pub forge_repository: Option<ForgeRepository>,
-    /// Explicit `--repo-url` override. When `Some`, the canonical resolver
+    /// Explicit `--repo-url` or `--remote` override. When `Some`, the canonical resolver
     /// skips the `gh api` parent lookup and uses this value directly.
     pub repo_url_override: Option<ForgeRepository>,
     /// True once the canonical resolver has run for this session — avoids
@@ -1202,6 +1230,10 @@ pub struct App {
     /// When `Some`, the user is editing the local PR filter. Captured keys
     /// update this draft; pressing Enter commits it to the tab state.
     pub pr_filter_draft: Option<String>,
+    /// State for the Sessions tab: persisted reviews for this checkout.
+    pub sessions_tab: crate::app::sessions_tab::SessionsTab,
+    /// Viewport height of the session list (set during render).
+    pub sessions_list_viewport_height: usize,
     /// Background-thread channel that delivers PR list fetch results.
     /// `Receiver` is only present while a fetch is in flight.
     pub pr_load_rx: Option<std::sync::mpsc::Receiver<PrLoadEvent>>,
@@ -1280,6 +1312,7 @@ pub struct App {
     pub pending_confirm: Option<ConfirmAction>,
     pub supports_keyboard_enhancement: bool,
     pub show_file_list: bool,
+    pub compact_folders: bool,
     /// `true` when the session was opened via `--all-files`. Drives the
     /// `PRISTINE · N files` chip in the status bar and prevents that chip
     /// from showing in the regular `--file <dir>` directory mode.
@@ -1390,6 +1423,9 @@ pub struct App {
     pub commit_order: CommitOrder,
     /// Which commits are selected when a multi-commit review first opens.
     pub commit_selection_start: CommitSelectionStart,
+    /// Configured `pr_comments_visibility` default for fresh PR sessions;
+    /// a persisted session restores its own value.
+    pub initial_comments_visibility: Option<crate::forge::remote_comments::PrCommentsVisibility>,
     /// Cached individual/subrange diffs keyed by (start_idx, end_idx) into review_commits
     pub commit_diff_cache: HashMap<(usize, usize), Vec<DiffFile>>,
     /// The combined "all selected" diff, cached for quick restoration
@@ -1637,14 +1673,95 @@ impl Default for FileTreeFilter {
     }
 }
 
+/// Runtime `:theme` picker state (`InputMode::ThemePicker`).
+///
+/// `candidates` is the full catalog (built-ins + local `*.toml` themes),
+/// built once when the picker opens. `filter` narrows the visible rows by
+/// substring; `draft` is the in-progress `/` prompt buffer, the same
+/// shape as `FileTreeDraft` -- `Some` steals keyboard input from
+/// navigation until it is committed (`Enter`) or discarded (`Esc`).
+#[derive(Default)]
+pub struct ThemePickerState {
+    pub candidates: Vec<String>,
+    pub filter: Option<String>,
+    pub draft: Option<String>,
+    /// Selection + scroll offset into the filtered view. A `ratatui::List`
+    /// rendered with this state auto-scrolls to keep the selection visible,
+    /// the same pattern as `FileListState`/`CommentNavigatorState`.
+    pub list_state: ratatui::widgets::ListState,
+    /// Snapshot of the theme active before the picker opened, restored on
+    /// `Esc`. `Theme` isn't cheap to identify by name (appearance/dark/light
+    /// resolution isn't invertible), so the picker keeps the actual value
+    /// rather than a name to re-resolve.
+    pub original: Option<Theme>,
+}
+
+impl ThemePickerState {
+    /// Indices into `candidates` that survive the applied `filter`
+    /// (case-insensitive substring match; empty/absent filter shows all).
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        match &self.filter {
+            None => (0..self.candidates.len()).collect(),
+            Some(needle) if needle.is_empty() => (0..self.candidates.len()).collect(),
+            Some(needle) => {
+                let needle_lower = needle.to_ascii_lowercase();
+                self.candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, name)| name.to_ascii_lowercase().contains(&needle_lower))
+                    .map(|(idx, _)| idx)
+                    .collect()
+            }
+        }
+    }
+
+    /// Index into the filtered view currently highlighted.
+    pub fn selected(&self) -> usize {
+        self.list_state.selected().unwrap_or(0)
+    }
+
+    pub fn select(&mut self, index: usize) {
+        self.list_state.select(Some(index));
+    }
+
+    /// The candidate name currently highlighted, if any rows are visible.
+    pub fn selected_name(&self) -> Option<&str> {
+        let filtered = self.filtered_indices();
+        filtered
+            .get(self.selected())
+            .and_then(|idx| self.candidates.get(*idx))
+            .map(|s| s.as_str())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct HelpState {
     pub scroll_offset: usize,
+    pub horizontal_offset: usize,
     pub viewport_height: usize,
-    pub total_lines: usize, // Set during render
+    pub viewport_width: usize,
+    pub total_lines: usize,    // Set during render
+    pub max_line_width: usize, // Set during render
     pub(crate) searchable_lines: Vec<String>,
     pub(crate) last_search_pattern: Option<String>,
     pub(crate) current_match_line: Option<usize>,
+}
+
+impl HelpState {
+    /// Furthest left column the popup can be panned to, so the widest help
+    /// line's tail can still reach the viewport.
+    pub(crate) fn max_horizontal_offset(&self) -> usize {
+        self.max_line_width.saturating_sub(self.viewport_width)
+    }
+
+    pub(crate) fn scroll_right(&mut self, columns: usize) {
+        self.horizontal_offset =
+            (self.horizontal_offset + columns).min(self.max_horizontal_offset());
+    }
+
+    pub(crate) fn scroll_left(&mut self, columns: usize) {
+        self.horizontal_offset = self.horizontal_offset.saturating_sub(columns);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1679,27 +1796,10 @@ pub struct SummaryState {
     pub(crate) selection_needs_scroll: bool,
 }
 
-/// Represents a comment location for deletion
-enum CommentLocation {
-    Review {
-        index: usize,
-    },
-    File {
-        path: std::path::PathBuf,
-        index: usize,
-    },
-    Line {
-        path: std::path::PathBuf,
-        line: u32,
-        side: LineSide,
-        index: usize,
-    },
-}
-
 /// What `detect_vcs` needs to open a backend. Bundled because these two
 /// always travel together: they are chosen once at startup and then replayed
 /// verbatim by the diff-watch worker when it opens its own backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VcsOpenOptions {
     git_backend_preference: GitBackendPreference,
     diff_whitespace_mode: DiffWhitespaceMode,
@@ -1728,6 +1828,8 @@ pub struct AppStartupOptions<'a> {
     pub show_pr_checks: bool,
     /// Whether pull-request conversation comments are fetched and rendered.
     pub show_pr_comments: bool,
+    /// Configured `pr_comments_visibility` default for fresh PR sessions.
+    pub pr_comments_visibility: Option<crate::forge::remote_comments::PrCommentsVisibility>,
     pub git_backend_preference: GitBackendPreference,
     pub diff_whitespace_mode: DiffWhitespaceMode,
     /// Which commits are selected when a multi-commit review first opens.
@@ -1735,7 +1837,7 @@ pub struct AppStartupOptions<'a> {
     /// Direct PR target (`tuicr pr <target>`). Mutually exclusive with the
     /// other selectors above; the binary validates that before reaching here.
     pub pr_target: Option<&'a str>,
-    /// `--repo-url` override for PR operations, already parsed into a
+    /// `--repo-url` or `--remote` override for PR operations, resolved into a
     /// `ForgeRepository`. When `Some`, the canonical resolver short-circuits
     /// the `gh api` parent lookup and uses this value directly.
     pub repo_url_override: Option<ForgeRepository>,
@@ -1747,7 +1849,7 @@ impl AppStartupOptions<'_> {
     fn vcs_open_options(&self) -> VcsOpenOptions {
         VcsOpenOptions {
             git_backend_preference: self.git_backend_preference,
-            diff_whitespace_mode: self.diff_whitespace_mode,
+            diff_whitespace_mode: self.diff_whitespace_mode.clone(),
         }
     }
 }
@@ -1757,6 +1859,7 @@ mod comment_vim;
 mod comments;
 mod commits;
 mod diff_load;
+mod editor_target;
 mod file_filter;
 mod gaps;
 mod init;
@@ -1766,7 +1869,9 @@ mod pr;
 mod reviewed;
 mod search;
 mod session;
+pub mod sessions_tab;
 mod submit;
+mod theme_picker;
 mod tree;
 mod visual;
 

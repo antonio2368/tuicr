@@ -469,19 +469,14 @@ fn forge_badge_label(kind: Option<ForgeKind>) -> &'static str {
     match kind {
         Some(ForgeKind::GitHub) => "github",
         Some(ForgeKind::GitLab) => "gitlab",
+        Some(ForgeKind::Gitea) => "gitea",
         Some(ForgeKind::Bitbucket) => "bitbucket",
         Some(ForgeKind::AzureDevOps) => "azure",
+        Some(ForgeKind::Gerrit) => "gerrit",
         None => "forge",
     }
 }
 
-/// Format a comment as multiple lines with a box border (themed version).
-///
-/// `author` advertises the comment's author in the top-row badge and tints
-/// the box border. Callers pass `Some(name)` for non-self comments — the
-/// resulting badge reads `[TYPE @name]`, mirroring the remote forge badge
-/// format used for remote PR threads. `None` keeps the existing neutral
-/// `[TYPE]` badge and theme border.
 /// Render `content` as border-prefixed, pre-wrapped lines (no cursor). In
 /// source mode Markdown is syntax-highlighted; in render mode its presentation
 /// form omits source delimiters. The editor has its own cursor-aware variant.
@@ -551,29 +546,42 @@ pub(crate) fn comment_body_display_lines(
     .len()
 }
 
+/// Map each rendered row of a remote thread to the index of the comment that
+/// owns it. Layout must match `format_remote_thread_lines`: per comment, one
+/// header row plus its body rows, then one footer row owned by the last
+/// comment.
+pub(crate) fn remote_thread_display_comment_indices(
+    theme: &Theme,
+    thread: &crate::forge::remote_comments::RemoteReviewThread,
+    width: usize,
+    render_markdown: bool,
+) -> Vec<usize> {
+    if !render_markdown {
+        return crate::forge::remote_comments::thread_display_comment_indices(thread);
+    }
+    let content_area = width.saturating_sub(BORDER_PREFIX_WIDTH + 1).max(1);
+    let mut indices = Vec::new();
+    for (comment_idx, comment) in thread.comments.iter().enumerate() {
+        let body_lines = crate::ui::markdown::render(
+            &comment.body,
+            content_area,
+            theme,
+            Style::default().fg(theme.fg_secondary),
+        )
+        .len();
+        indices.extend(std::iter::repeat_n(comment_idx, 1 + body_lines));
+    }
+    indices.push(thread.comments.len().saturating_sub(1));
+    indices
+}
+
 pub(crate) fn remote_thread_display_lines(
     theme: &Theme,
     thread: &crate::forge::remote_comments::RemoteReviewThread,
     width: usize,
     render_markdown: bool,
 ) -> usize {
-    if !render_markdown {
-        return crate::forge::remote_comments::thread_display_lines(thread);
-    }
-    let content_area = width.saturating_sub(BORDER_PREFIX_WIDTH + 1).max(1);
-    1 + thread
-        .comments
-        .iter()
-        .map(|comment| {
-            1 + crate::ui::markdown::render(
-                &comment.body,
-                content_area,
-                theme,
-                Style::default().fg(theme.fg_secondary),
-            )
-            .len()
-        })
-        .sum::<usize>()
+    remote_thread_display_comment_indices(theme, thread, width, render_markdown).len()
 }
 
 pub(crate) fn remote_summary_display_lines(
@@ -595,6 +603,13 @@ pub(crate) fn remote_summary_display_lines(
     .len()
 }
 
+/// Format a comment as multiple lines with a box border (themed version).
+///
+/// `author` advertises the comment's author in the top-row badge and tints
+/// the box border. Callers pass `Some(name)` for non-self comments — the
+/// resulting badge reads `[TYPE @name]`, mirroring the remote forge badge
+/// format used for remote PR threads. `None` keeps the existing neutral
+/// `[TYPE]` badge and theme border.
 pub fn format_comment_lines(
     theme: &Theme,
     comment_type: CommentTypePresentation,

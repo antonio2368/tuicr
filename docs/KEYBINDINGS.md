@@ -148,8 +148,18 @@ Shown below the file tree when local comments or visible remote PR threads exist
 `e` opens the file at the cursor's line. Terminal editors (`vim`, `nvim`, `nano`, …)
 take over the screen and tuicr reloads the diff once they exit. Windowed editors
 (`code`, `cursor`, `zed`, `subl`, …) open in their own window while tuicr stays on
-screen; reload with `:e` after editing. Adding `--wait` to `$EDITOR` opts a windowed
-editor back into the blocking behaviour.
+screen; reload with `:e` after editing. Adding `--wait` to the editor command opts a
+windowed editor back into the blocking behaviour. Set the `editor` config key to
+override `$EDITOR`.
+
+In PR review `e` opens the revision under review, not whatever the checkout
+happens to hold. When the local file *is* that revision you get the real file and
+your edits land in it; otherwise — wrong branch checked out, file added or deleted
+by the PR, no checkout at all — tuicr writes a read-only copy of the PR's content
+to a temp directory and opens that, so the text and the line the cursor sits on
+match the diff. The status bar names which one you got, e.g.
+`Opened src/main.rs @ 1a2b3c4 (read-only PR copy)`. Binary files are only opened
+from the checkout, never copied.
 
 ## Visual mode
 
@@ -199,7 +209,7 @@ In command mode,
 |---------|--------|
 | `:{N}` | Jump to new-side line N in current file |
 | `:o{N}` | Jump to old-side line N in current file (matches deletions) |
-| `:w` | Save session |
+| `:w` (`:write`) | Save session |
 | `:e` (`:reload`) | Reload diff files |
 | `:edit` | Open focused file in `$EDITOR` |
 | `:clip` (`:export`) | Copy review to clipboard |
@@ -207,17 +217,26 @@ In command mode,
 | `:open-url` | Open the reviewed PR in the system browser (PR mode); copy the URL if launching fails |
 | `:summary` | Show all pending local-draft comments; `j`/`k` select and `Enter` jumps |
 | `:diff` | Toggle diff view (unified / side-by-side) |
-| `:vim` / `:novim` (`:set vim` / `:set novim`) | Enable/toggle/disable vim modal editing in the comment box (overrides `comment_vim`) |
-| `:commits` | Select commits to review |
+| `:theme` | Open the runtime theme picker (live preview; `/` filters, `Enter` applies and saves, `Esc` reverts) |
+| `:theme <name>` | Apply and save `<name>` directly, without opening the picker |
+| `:focus` (`:f`) | Toggle single-file view |
+| `:stage` | Stage reviewed files (unstaged diffs only) |
+| `:vim` (`:set vim!`) / `:novim` (`:set novim`) / `:set vim` | Toggle / disable / enable vim modal editing in the comment box (overrides `comment_vim`) |
+| `:commits` (`:targets`) | Select commits to review |
 | `:commits all` | Select every commit in the open PR |
 | `:commits since-review` | Select commits newer than your latest submitted PR review |
+| `:prs` | Open the review target selector on Pull Requests |
+| `:sessions` (`:reviews`) | Resume a saved review for this checkout |
 | `:submit` | Open submit picker (Comment / Approve / Request changes / Draft) |
 | `:submit comment` | Submit a Comment review |
 | `:submit approve` | Submit an Approve review |
 | `:submit request-changes` | Submit a Request-changes review |
-| `:submit draft` | Submit a Draft review (pending on GitHub) |
+| `:submit draft` | Submit a Draft (pending) review |
+| `:comments unresolved` | Show unresolved remote comments (PR mode, default) |
+| `:comments all` | Show all remote comments including resolved and outdated |
+| `:comments hide` | Hide remote comments in PR mode |
 | `:set wrap` | Enable line wrap in diff view |
-| `:set wrap!` | Toggle line wrap in diff view |
+| `:set wrap!` (`:wrap`) | Toggle line wrap in diff view |
 | `:set render-markdown` | Render Markdown in comments and PR descriptions (on by default; comment editing stays in source form) |
 | `:set no-render-markdown` | Show Markdown source in comments and PR descriptions |
 | `:set relativenumber` / `:set norelativenumber` | Enable / disable relative rendered-row numbers |
@@ -230,17 +249,19 @@ In command mode,
 | `:set reviewed!` / `:reviewed` | Toggle files already marked reviewed |
 | `:clear` | Clear all comments |
 | `:clearc` | Clear comments without clearing reviewed marks |
+| `:help` (`:h`) | Open the help screen |
+| `:messages` | Open full details for the current error |
 | `:version` | Show tuicr version |
 | `:update` | Check for updates |
-| `:q` | Quit (warns on unsaved comments; discards review-only state) |
-| `:q!` | Force quit |
+| `:q` (`:quit`) | Quit (warns on unsaved comments; discards review-only state) |
+| `:q!` (`:quit!`) | Force quit |
 | `:x` / `:wq` | Save and quit (prompts to copy if comments exist) |
 | `ZZ` | Save and quit |
 | `ZQ` | Quit without saving |
 | `?` | Toggle help |
 
-Pressing bare `q` no longer quits; it prints a reminder to use `:q` instead — a transitional
-affordance that will be removed in a future release.
+Pressing bare `q` no longer quits by default; it prints a reminder to use `:q` instead. Set
+`q_quits = true` to restore `q` as a quit key in review modes.
 
 The summary replaces the diff while leaving the file sidebar visible when it is open. The first
 pending comment is selected when the summary opens. Use `j`/`k` to select the next
@@ -249,21 +270,48 @@ to the continuous diff and jumps to the selected comment, leaving single-file vi
 while `Esc` returns without jumping. Reviewed files and hunks are revealed for the jump without
 losing their reviewed state.
 
-`draft` applies to GitHub only. `comment` and `approve` work on GitHub, GitLab, and Bitbucket.
-`request-changes` works on GitHub and GitLab, but not Bitbucket yet.
+The theme picker lists every bundled theme plus any local `*.toml` themes in the theme directory.
+`j`/`k` move the selection and immediately repaint the UI with that theme (live preview) without
+saving anything. `/` opens a filter prompt — type to narrow the list by substring, `Enter` applies
+the filter and returns to navigation, `Esc` discards the filter edit without changing the list.
+`Enter` on the picker itself keeps the currently previewed theme for the rest of the session. Like
+other `:` toggles, the choice is not written to `config.toml`; set `theme = "<name>"` there to keep
+it. `Esc` on the picker reverts the preview to whatever theme was active before it opened.
+
+Not every forge supports every event:
+
+| Event | GitHub | GitLab | Gitea | Bitbucket | Azure DevOps | Gerrit |
+|---|---|---|---|---|---|---|
+| `comment` | yes | yes | yes | yes | yes | yes |
+| `approve` | yes | yes | yes | yes | yes (vote +10) | yes (vote +2) |
+| `request-changes` | yes | yes | yes | no | yes (vote -10) | yes (vote -1) |
+| `draft` | yes | yes | yes | no | yes (plain comment) | yes |
+
+Bitbucket rejects `request-changes` and `draft` up front rather than silently downgrading them.
+Azure DevOps has no pending-review primitive, so `draft` posts as a plain comment with no vote.
+Gitea requires a review summary for `request-changes` and `draft`, and for `comment` when there
+are no inline comments; inline comments alone do not satisfy it. GitLab `draft` creates draft
+notes that the author publishes from GitLab's own "Submit review" UI. Gerrit `draft` stores draft
+comments that the author publishes from Gerrit's Reply UI.
 
 ## Commit selection / review target selector
 
 | Key | Action |
 |-----|--------|
-| `Tab` / `Shift-Tab` | Switch between Local and Pull Requests tabs |
+| `Tab` / `Shift-Tab` | Switch between Local, Pull Requests, and Sessions tabs |
 | `j` / `k` | Move selection |
 | `Space` | Toggle local commit selection |
-| `Enter` | Confirm local commit range, open PR, or load more PRs |
+| `Enter` | Confirm local commit range, open PR, load more PRs, or resume a saved review |
 | `/` | Filter currently loaded PR rows locally |
 | `r` | In Pull Requests tab, toggle all open PRs / PRs requesting your review |
 | `Esc` | Return to the diff |
 | `:q` | Quit |
+
+The Sessions tab lists saved reviews for the current checkout, so you can pick one
+instead of retyping the commit range it was opened with. Rows show the review target,
+comment count, reviewed files, and age. Reviews with no comments and no reviewed files
+are omitted. Selecting a saved PR review re-fetches it from the forge, the same as
+opening it from the Pull Requests tab.
 
 ## Inline commit selector
 

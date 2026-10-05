@@ -93,6 +93,10 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         CommandKind::Targets(TargetTab::Local),
     ),
     CommandSpec::new(&["prs"], CommandKind::Targets(TargetTab::PullRequests)),
+    CommandSpec::new(
+        &["sessions", "reviews"],
+        CommandKind::Targets(TargetTab::Sessions),
+    ),
     CommandSpec::new(&["submit"], CommandKind::SubmitPicker),
     CommandSpec::new(
         &["submit comment"],
@@ -108,6 +112,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     ),
     CommandSpec::new(&["submit draft"], CommandKind::Submit(SubmitEvent::Draft)),
     CommandSpec::new(&["summary"], CommandKind::Summary),
+    CommandSpec::new(&["theme"], CommandKind::ThemePicker),
     CommandSpec::new(
         &["comments unresolved"],
         CommandKind::Comments(PrCommentsVisibility::Unresolved),
@@ -176,6 +181,7 @@ enum CommandKind {
     SubmitPicker,
     Submit(SubmitEvent),
     Comments(PrCommentsVisibility),
+    ThemePicker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +212,9 @@ pub fn handle_mouse_event(app: &mut App, event: MouseEvent) {
             match app.input_mode {
                 InputMode::Help | InputMode::MessageDetails => handle_help_action(app, action),
                 InputMode::Summary => handle_summary_action(app, action),
+                InputMode::ThemePicker => {
+                    app.move_theme_picker_selection(if scroll_up { -1 } else { 1 });
+                }
                 InputMode::CommitSelect | InputMode::Normal if over_commit_list => {
                     wheel_commit_list(app, scroll_up);
                 }
@@ -508,10 +517,13 @@ fn handle_export(app: &mut App) {
 /// review stays out of the clipboard, so a single comment can go straight into
 /// a chat message or an agent prompt.
 fn handle_copy_comment_at_cursor(app: &mut App) {
-    let Some(content) = app.comment_content_at_cursor() else {
+    let Some(content) = app
+        .comment_content_at_cursor()
+        .or_else(|| app.remote_comment_content_at_cursor())
+    else {
         if app.cursor_on_remote_thread() {
             let forge = app.forge_display_name();
-            app.set_message(format!("Y copies local comments; this one is on {forge}"));
+            app.set_message(format!("No copyable comment in this {forge} thread"));
         } else {
             app.set_message("No comment at cursor");
         }
@@ -675,6 +687,8 @@ pub fn handle_help_action(app: &mut App, action: Action) {
     match action {
         Action::CursorDown(n) => app.help_scroll_down(n),
         Action::CursorUp(n) => app.help_scroll_up(n),
+        Action::ScrollLeft(n) => app.help_scroll_left(n),
+        Action::ScrollRight(n) => app.help_scroll_right(n),
         Action::HalfPageDown => app.help_scroll_down(app.help_state.viewport_height / 2),
         Action::HalfPageUp => app.help_scroll_up(app.help_state.viewport_height / 2),
         Action::PageDown => app.help_scroll_down(app.help_state.viewport_height),
@@ -766,6 +780,14 @@ pub fn handle_command_action(app: &mut App, action: Action) {
                 dispatch_command(app, spec.kind)
             } else if let Some((lineno, side)) = parse_lineno_command(&cmd) {
                 app.go_to_source_line(lineno, side);
+                CommandAfterDispatch::ExitCommandMode
+            } else if let Some(name) = cmd.strip_prefix("theme ") {
+                let name = name.trim();
+                if name.is_empty() {
+                    app.set_message(format!("Unknown command: {cmd}"));
+                } else {
+                    app.apply_theme(name);
+                }
                 CommandAfterDispatch::ExitCommandMode
             } else {
                 app.set_message(format!("Unknown command: {cmd}"));
@@ -1023,6 +1045,11 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
             app.enter_summary_mode();
             CommandAfterDispatch::KeepMode
         }
+        CommandKind::ThemePicker => {
+            app.exit_command_mode();
+            app.enter_theme_picker_mode();
+            CommandAfterDispatch::KeepMode
+        }
         CommandKind::Version => {
             app.set_message(format!("tuicr v{}", env!("CARGO_PKG_VERSION")));
             CommandAfterDispatch::ExitCommandMode
@@ -1105,6 +1132,10 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
                 }
                 (TargetTab::PullRequests, Err(e)) => {
                     app.set_error(format!("Failed to open PR selector: {e}"));
+                    CommandAfterDispatch::ExitCommandMode
+                }
+                (TargetTab::Sessions, Err(e)) => {
+                    app.set_error(format!("Failed to open session selector: {e}"));
                     CommandAfterDispatch::ExitCommandMode
                 }
             }
@@ -1515,7 +1546,23 @@ pub fn handle_commit_select_action(app: &mut App, action: Action) {
         other => match app.target_tab {
             TargetTab::Local => handle_local_target_action(app, other),
             TargetTab::PullRequests => handle_pr_target_action(app, other),
+            TargetTab::Sessions => handle_sessions_target_action(app, other),
         },
+    }
+}
+
+fn handle_sessions_target_action(app: &mut App, action: Action) {
+    match action {
+        Action::CommitSelectUp => app.sessions_tab_cursor_up(),
+        Action::CommitSelectDown => app.sessions_tab_cursor_down(),
+        Action::ConfirmCommitSelect => {
+            if let Err(e) = app.sessions_tab_select() {
+                app.set_error(format!("Failed to open session: {e}"));
+            }
+        }
+        // Space is a no-op: sessions are picked, not multi-selected.
+        Action::ToggleCommitSelect => {}
+        _ => {}
     }
 }
 
@@ -1735,6 +1782,39 @@ fn handle_file_tree_prompt_action(app: &mut App, action: Action) {
         Action::ClearLine => app.file_tree_prompt_clear_line(),
         Action::SubmitInput => app.commit_file_tree_prompt(),
         Action::ExitMode => app.cancel_file_tree_prompt(),
+        _ => {}
+    }
+}
+
+/// Handle actions in `InputMode::ThemePicker`. Mirrors
+/// `handle_file_list_action`'s prompt-editing gate: while the `/` filter
+/// draft is open, input goes to `handle_theme_picker_filter_action` instead
+/// of list navigation.
+pub fn handle_theme_picker_action(app: &mut App, action: Action) {
+    if app.theme_picker_filtering() {
+        handle_theme_picker_filter_action(app, action);
+        return;
+    }
+    match action {
+        Action::CursorDown(n) => app.move_theme_picker_selection(n as isize),
+        Action::CursorUp(n) => app.move_theme_picker_selection(-(n as isize)),
+        Action::ThemePickerFilter => app.begin_theme_picker_filter(),
+        Action::SubmitInput => app.confirm_theme_picker(),
+        Action::ExitMode => app.cancel_theme_picker(),
+        Action::Quit => app.should_quit = true,
+        _ => {}
+    }
+}
+
+/// Handle input while the theme picker's `/` filter draft is open. Mirrors
+/// `handle_file_tree_prompt_action`.
+fn handle_theme_picker_filter_action(app: &mut App, action: Action) {
+    match action {
+        Action::InsertChar(c) => app.theme_picker_filter_insert_char(c),
+        Action::DeleteChar => app.theme_picker_filter_delete_char(),
+        Action::ClearLine => app.theme_picker_filter_clear_line(),
+        Action::SubmitInput => app.commit_theme_picker_filter(),
+        Action::ExitMode => app.cancel_theme_picker_filter(),
         _ => {}
     }
 }

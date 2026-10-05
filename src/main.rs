@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -11,21 +11,23 @@ use crossterm::{
 
 use tuicr::app::{self, App, AppStartupOptions, FocusedPanel, InputMode};
 use tuicr::cli::parse_cli_args;
+use tuicr::config::IgnoreWhitespaceConfig;
 use tuicr::editor::{EditorCommand, EditorError, EditorLaunch, EditorSurface, EditorTarget};
 use tuicr::handler::{
     handle_command_action, handle_comment_action, handle_comment_navigator_action,
     handle_commit_select_action, handle_commit_selector_action, handle_confirm_action,
     handle_diff_action, handle_file_list_action, handle_help_action, handle_mouse_event,
     handle_search_action, handle_submit_action_picker_action, handle_submit_confirm_action,
-    handle_submit_resolver_action, handle_summary_action, handle_visual_action,
+    handle_submit_resolver_action, handle_summary_action, handle_theme_picker_action,
+    handle_visual_action,
 };
 use tuicr::input::{
-    Action, map_file_tree_mode, map_file_tree_prompt_mode, map_key_to_action,
-    map_target_filter_mode,
+    Action, map_file_tree_mode_with_q_quits, map_file_tree_prompt_mode,
+    map_key_to_action_with_q_quits, map_target_filter_mode, map_theme_picker_filter_mode,
 };
 use tuicr::terminal_state::{TerminalFeatures, TerminalSession};
 use tuicr::theme::resolve_theme_with_config;
-use tuicr::vcs::{DiffWhitespaceMode, GitBackendPreference};
+use tuicr::vcs::{DiffWhitespaceMode, GitBackendPreference, WhitespaceAutoPolicy};
 use tuicr::{config, handler, profile, ui, update};
 
 /// Timeout for the "press Ctrl+C again to exit" feature
@@ -47,6 +49,10 @@ fn event_drain_timeout(drained: usize) -> Option<Duration> {
         n if n < EVENT_DRAIN_LIMIT => Some(Duration::ZERO),
         _ => None,
     }
+}
+
+fn should_probe_keyboard_enhancement(output_to_stdout: bool, stdin_is_terminal: bool) -> bool {
+    !output_to_stdout && stdin_is_terminal
 }
 
 fn main() -> anyhow::Result<()> {
@@ -78,10 +84,13 @@ fn main() -> anyhow::Result<()> {
     // Check keyboard enhancement support before enabling raw mode.
     // Skip when --stdout is used because the probe writes escape sequences to stdout,
     // which would leak into the captured export output.
-    let keyboard_enhancement_supported = if cli_args.output_to_stdout {
-        false
-    } else {
+    let keyboard_enhancement_supported = if should_probe_keyboard_enhancement(
+        cli_args.output_to_stdout,
+        io::stdin().is_terminal(),
+    ) {
         matches!(supports_keyboard_enhancement(), Ok(true))
+    } else {
+        false
     };
 
     // --path implies --working-tree unless -r is explicitly provided
@@ -160,15 +169,29 @@ fn main() -> anyhow::Result<()> {
             .as_ref()
             .and_then(|cfg| cfg.backend.as_deref()),
     );
-    let diff_whitespace_mode = if config_outcome
-        .config
-        .as_ref()
-        .and_then(|cfg| cfg.ignore_whitespace)
-        .unwrap_or(false)
-    {
-        DiffWhitespaceMode::IgnoreAll
-    } else {
-        DiffWhitespaceMode::Normal
+    let diff_whitespace_mode = match config_outcome.config.as_ref() {
+        Some(cfg) => match cfg.ignore_whitespace {
+            Some(IgnoreWhitespaceConfig::Auto) => DiffWhitespaceMode::Auto(
+                WhitespaceAutoPolicy::with_overrides(cfg.ignore_whitespace_overrides.clone()),
+            ),
+            Some(IgnoreWhitespaceConfig::Bool(true)) => DiffWhitespaceMode::IgnoreAll,
+            Some(IgnoreWhitespaceConfig::Bool(false)) | None => DiffWhitespaceMode::Normal,
+        },
+        None => DiffWhitespaceMode::Normal,
+    };
+
+    let repo_url_override = match cli_args.remote.as_deref() {
+        Some(name) => {
+            let vcs = tuicr::vcs::GitBackend::discover(
+                git_backend_preference,
+                diff_whitespace_mode.clone(),
+            )?;
+            Some(tuicr::forge::resolve_remote_repository(&vcs, name)?)
+        }
+        None => cli_args
+            .repo_url
+            .as_deref()
+            .and_then(tuicr::forge::parse_any_remote_url),
     };
 
     let commit_order = match config_outcome
@@ -186,6 +209,15 @@ fn main() -> anyhow::Result<()> {
     {
         Some("oldest") => app::CommitSelectionStart::Oldest,
         _ => app::CommitSelectionStart::All,
+    };
+    let pr_comments_visibility = match config_outcome
+        .config
+        .as_ref()
+        .and_then(|cfg| cfg.pr_comments_visibility.as_deref())
+    {
+        Some("all") => Some(tuicr::forge::remote_comments::PrCommentsVisibility::All),
+        Some("hide") => Some(tuicr::forge::remote_comments::PrCommentsVisibility::Hide),
+        _ => None,
     };
 
     let mut app = match profile::time("startup.app_init", || {
@@ -212,14 +244,12 @@ fn main() -> anyhow::Result<()> {
                     .as_ref()
                     .and_then(|cfg| cfg.show_pr_comments)
                     .unwrap_or(true),
+                pr_comments_visibility,
                 git_backend_preference,
                 diff_whitespace_mode,
                 commit_selection,
                 pr_target: cli_args.pr_target.as_deref(),
-                repo_url_override: cli_args
-                    .repo_url
-                    .as_deref()
-                    .and_then(tuicr::forge::parse_any_remote_url),
+                repo_url_override,
             },
         )
     }) {
@@ -234,6 +264,8 @@ fn main() -> anyhow::Result<()> {
                     app.leader_key = leader;
                 }
                 app.comment_vim_enabled = cfg.comment_vim.unwrap_or(false);
+                app.q_quits = cfg.q_quits.unwrap_or(false);
+                app.editor_override = cfg.editor.clone();
                 if let Some(w) = cfg.comment_tab_width {
                     app.comment_tab_width = w;
                 }
@@ -307,6 +339,8 @@ fn main() -> anyhow::Result<()> {
     if let Some(ref cfg) = config_outcome.config {
         app.show_pr_checks = cfg.show_pr_checks.unwrap_or(false);
         app.show_pr_comments = cfg.show_pr_comments.unwrap_or(true);
+        app.initial_comments_visibility = pr_comments_visibility;
+        app.set_compact_folders(cfg.compact_folders.unwrap_or(false));
         if cfg.show_file_list == Some(false) {
             app.show_file_list = false;
             app.focused_panel = FocusedPanel::Diff;
@@ -654,14 +688,25 @@ fn main() -> anyhow::Result<()> {
                         // An open file-tree prompt (`i`/`e`/`/`) captures all
                         // input until Enter/Esc, like the PR filter above.
                         map_file_tree_prompt_mode(key)
+                    } else if app.input_mode == InputMode::ThemePicker
+                        && app.theme_picker_filtering()
+                    {
+                        // The theme picker's `/` filter draft captures all
+                        // input until Enter/Esc, same shape as the two above.
+                        map_theme_picker_filter_mode(key)
                     } else if app.input_mode == InputMode::Normal
                         && app.focused_panel == FocusedPanel::FileList
                     {
                         // The tree claims i/e/I/E and `/` for filtering; the
                         // diff keeps its own meanings for those keys.
-                        map_file_tree_mode(key, app.leader_key)
+                        map_file_tree_mode_with_q_quits(key, app.leader_key, app.q_quits)
                     } else {
-                        map_key_to_action(key, app.input_mode, app.leader_key)
+                        map_key_to_action_with_q_quits(
+                            key,
+                            app.input_mode,
+                            app.leader_key,
+                            app.q_quits,
+                        )
                     };
 
                     // Handle pending command setters (these work in any mode)
@@ -743,7 +788,12 @@ fn main() -> anyhow::Result<()> {
 
                     dispatch_action(&mut app, action);
                     if let Some(target) = app.take_pending_editor_target() {
-                        match run_editor_from_tui(&mut terminal, &target) {
+                        match run_editor_from_tui(
+                            &mut terminal,
+                            &target,
+                            app.editor_override.as_deref(),
+                            app.output_to_stdout,
+                        ) {
                             // The editor is still open, so there is nothing to
                             // pick up yet; the user reloads once they are done.
                             Ok(Ok(EditorOutcome::Detached(launch))) => {
@@ -753,7 +803,7 @@ fn main() -> anyhow::Result<()> {
                                 } else {
                                     ""
                                 };
-                                app.set_message(format!("Opened {}{hint}", target.path.display()));
+                                app.set_message(format!("Opened {}{hint}", target.label));
                             }
                             Ok(Ok(EditorOutcome::Finished)) => {
                                 if app.diff_source.includes_worktree_changes() {
@@ -766,7 +816,7 @@ fn main() -> anyhow::Result<()> {
                                             };
                                             app.set_message(format!(
                                                 "Opened {} and reloaded {count} files{invalidated_suffix}",
-                                                target.path.display()
+                                                target.label
                                             ));
                                         }
                                         Err(err) => {
@@ -776,7 +826,7 @@ fn main() -> anyhow::Result<()> {
                                         }
                                     }
                                 } else {
-                                    app.set_message(format!("Opened {}", target.path.display()));
+                                    app.set_message(format!("Opened {}", target.label));
                                 }
                             }
                             Ok(Err(err)) => app.set_error(err.to_string()),
@@ -823,6 +873,15 @@ fn main() -> anyhow::Result<()> {
         eprintln!("Warning: failed to clear active review session marker: {e}");
     }
 
+    // Always report how the review ended, even with zero comments, so a
+    // human or agent watching the pane can tell "reviewed everything, had
+    // nothing to flag" apart from "quit without looking".
+    let reviewed = app.session.reviewed_count();
+    let total = app.session.files.len();
+    let comments = app.session.comment_count();
+    let comment_word = if comments == 1 { "comment" } else { "comments" };
+    eprintln!("tuicr-summary: reviewed {reviewed}/{total} files, {comments} {comment_word} added");
+
     // Print pending stdout output if --stdout was used
     if let Some(output) = app.pending_stdout_output {
         print!("{output}");
@@ -844,6 +903,7 @@ fn dispatch_action(app: &mut App, action: Action) {
         InputMode::SubmitResolver => handle_submit_resolver_action(app, action),
         InputMode::SubmitConfirm => handle_submit_confirm_action(app, action),
         InputMode::SubmitActionPicker => handle_submit_action_picker_action(app, action),
+        InputMode::ThemePicker => handle_theme_picker_action(app, action),
         InputMode::Normal => match app.focused_panel {
             FocusedPanel::FileList => handle_file_list_action(app, action),
             FocusedPanel::Comments => handle_comment_navigator_action(app, action),
@@ -942,15 +1002,26 @@ enum EditorOutcome {
 fn run_editor_from_tui<W: Write>(
     terminal: &mut TerminalSession<W>,
     target: &EditorTarget,
+    editor_override: Option<&str>,
+    output_to_stdout: bool,
 ) -> anyhow::Result<Result<EditorOutcome, EditorError>> {
-    let command = EditorCommand::from_env(target);
+    let command = EditorCommand::from_env(editor_override, target);
     // Windowed editors never draw on our terminal, so suspending would only
     // blank the TUI for as long as the editor takes to come up.
     if command.surface() == EditorSurface::Gui {
         return Ok(tuicr::editor::launch_editor(&command).map(EditorOutcome::Detached));
     }
     let suspension = terminal.suspend()?;
-    let editor_result = tuicr::editor::run_editor(&command);
+    // When tuicr was launched with `--stdout`, its own stdout is a file or
+    // pipe. A terminal editor spawned via `.status()` would inherit that
+    // non-TTY stdout and refuse to render (e.g. `vim: Output is not to a
+    // terminal`). Re-attach the editor's stdio to `/dev/tty` — the same
+    // device tuicr already renders the TUI on in this mode.
+    let editor_result = if output_to_stdout {
+        tuicr::editor::run_editor_on_tty(&command)
+    } else {
+        tuicr::editor::run_editor(&command)
+    };
     suspension.resume()?;
     Ok(editor_result.map(|()| EditorOutcome::Finished))
 }
@@ -976,5 +1047,12 @@ mod tests {
             None,
             "a capped burst must repaint instead of draining forever"
         );
+    }
+
+    #[test]
+    fn keyboard_enhancement_probe_requires_interactive_stdin() {
+        assert!(should_probe_keyboard_enhancement(false, true));
+        assert!(!should_probe_keyboard_enhancement(false, false));
+        assert!(!should_probe_keyboard_enhancement(true, true));
     }
 }

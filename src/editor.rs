@@ -17,10 +17,15 @@ const LAUNCH_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 /// suspend/resume code does not need to know about repository-relative paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorTarget {
-    /// Absolute path to the local worktree file.
+    /// Absolute path handed to the editor: the local worktree file, or in PR
+    /// review a read-only snapshot of the reviewed revision.
     pub path: PathBuf,
     /// One-based source line to request from editors that support it.
     pub line: Option<u32>,
+    /// What the status bar calls the opened file. A snapshot lives at a
+    /// temp-dir path nobody wants to read, so the App supplies the repository
+    /// path here, plus the revision when it is not the worktree's.
+    pub label: String,
 }
 
 /// Fully expanded editor invocation.
@@ -36,13 +41,14 @@ pub struct EditorCommand {
 }
 
 impl EditorCommand {
-    /// Builds an invocation from `$EDITOR`.
+    /// Builds an invocation from the configured editor.
+    /// Builds an invocation from `$EDITOR` or the config `editor` override.
     ///
     /// An unset, empty, or unparsable value falls back to `vi` so the caller
     /// always gets a concrete command to run.
-    pub fn from_env(target: &EditorTarget) -> Self {
-        let editor = std::env::var("EDITOR").unwrap_or_default();
-        Self::from_editor(&editor, target)
+    pub fn from_env(editor_override: Option<&str>, target: &EditorTarget) -> Self {
+        let env_editor = std::env::var("EDITOR").unwrap_or_default();
+        Self::from_editor(&resolve_editor(editor_override, &env_editor), target)
     }
 
     /// Builds an invocation from an editor command string.
@@ -83,6 +89,38 @@ impl EditorCommand {
     /// boundary.
     pub fn run(&self) -> std::io::Result<std::process::ExitStatus> {
         Command::new(&self.program).args(&self.args).status()
+    }
+
+    /// Runs the prepared editor command with stdin/stdout/stderr re-attached
+    /// to the controlling terminal at `/dev/tty`.
+    ///
+    /// Needed when tuicr was launched with `--stdout`: its own stdout is a
+    /// file or pipe, and a terminal editor spawned via `.status()` would
+    /// inherit that non-TTY stdout and refuse to render (e.g. vim's
+    /// "Output is not to a terminal" warning). The TUI itself already draws
+    /// on `/dev/tty` in that mode, so pointing the editor at the same device
+    /// is safe.
+    ///
+    /// On non-Unix targets `/dev/tty` doesn't exist, so this falls back to
+    /// [`Self::run`].
+    pub fn run_on_tty(&self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        {
+            use std::fs::OpenOptions;
+            let stdin = OpenOptions::new().read(true).open("/dev/tty")?;
+            let stdout = OpenOptions::new().write(true).open("/dev/tty")?;
+            let stderr = OpenOptions::new().write(true).open("/dev/tty")?;
+            Command::new(&self.program)
+                .args(&self.args)
+                .stdin(Stdio::from(stdin))
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr))
+                .status()
+        }
+        #[cfg(not(unix))]
+        {
+            self.run()
+        }
     }
 
     /// Spawns the prepared editor command without waiting for it to exit.
@@ -207,6 +245,13 @@ enum EditorFamily {
     Plain,
 }
 
+fn resolve_editor(editor_override: Option<&str>, env_editor: &str) -> String {
+    editor_override
+        .filter(|editor| !editor.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| env_editor.to_string())
+}
+
 fn editor_family(program: &str) -> EditorFamily {
     let name = Path::new(program)
         .file_name()
@@ -248,6 +293,17 @@ pub fn run_editor(command: &EditorCommand) -> Result<(), EditorError> {
     }
 }
 
+/// Runs `command` with stdin/stdout/stderr wired to `/dev/tty` instead of
+/// tuicr's inherited stdio. Used when tuicr was launched with `--stdout` so
+/// the editor still sees a terminal even though tuicr's own stdout is a file.
+pub fn run_editor_on_tty(command: &EditorCommand) -> Result<(), EditorError> {
+    match command.run_on_tty() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(EditorError::Exit(status)),
+        Err(err) => Err(EditorError::Launch(err)),
+    }
+}
+
 /// Hands `command` to a windowed editor without waiting for it to exit.
 pub fn launch_editor(command: &EditorCommand) -> Result<EditorLaunch, EditorError> {
     command.spawn_detached().map_err(EditorError::Launch)
@@ -261,6 +317,7 @@ mod tests {
         EditorTarget {
             path: PathBuf::from("/repo/src/main.rs"),
             line,
+            label: "src/main.rs".to_string(),
         }
     }
 
@@ -279,6 +336,27 @@ mod tests {
             assert_eq!(command.program, editor);
             assert_eq!(args(&command), vec!["+42", "/repo/src/main.rs"]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_on_tty_runs_true_and_reports_success() {
+        // /bin/true exits 0 immediately without reading stdin, so this
+        // exercises the /dev/tty wiring path without needing a real editor.
+        // CI and other headless runners have no controlling terminal, so
+        // /dev/tty returns ENXIO — skip cleanly in that case rather than
+        // fail on a machine that literally cannot exercise this code path.
+        if std::fs::File::open("/dev/tty").is_err() {
+            return;
+        }
+        let command = EditorCommand {
+            program: "true".to_string(),
+            args: Vec::new(),
+        };
+        let status = command
+            .run_on_tty()
+            .expect("run_on_tty must open /dev/tty and spawn");
+        assert!(status.success(), "true should exit 0");
     }
 
     #[test]
@@ -411,5 +489,29 @@ mod tests {
         let command = EditorCommand::from_editor("", &target(None));
         assert_eq!(command.program, "vi");
         assert_eq!(args(&command), vec!["/repo/src/main.rs"]);
+    }
+
+    #[test]
+    fn config_override_wins_over_env() {
+        assert_eq!(
+            resolve_editor(Some("from-config"), "from-env"),
+            "from-config"
+        );
+    }
+
+    #[test]
+    fn env_is_used_without_config_override() {
+        assert_eq!(resolve_editor(None, "from-env"), "from-env");
+    }
+
+    #[test]
+    fn blank_config_override_falls_back_to_env() {
+        assert_eq!(resolve_editor(Some("  "), "from-env"), "from-env");
+    }
+
+    #[test]
+    fn missing_env_and_config_fall_back_to_vi() {
+        let command = EditorCommand::from_editor(&resolve_editor(None, ""), &target(None));
+        assert_eq!(command.program, "vi");
     }
 }

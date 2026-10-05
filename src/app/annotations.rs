@@ -174,19 +174,14 @@ impl App {
                     let Some(_muted) = visibility.render_decision(thread) else {
                         continue;
                     };
-                    let n = crate::ui::comment_panel::format_remote_thread_lines(
-                        &self.theme,
+                    Self::push_remote_thread_annotations(
+                        &mut self.line_annotations,
+                        thread_idx,
                         thread,
-                        _muted,
-                        self.forge_kind(),
+                        &self.theme,
                         self.diff_state.viewport_width.saturating_sub(1),
                         self.render_markdown,
-                    )
-                    .len();
-                    for _ in 0..n {
-                        self.line_annotations
-                            .push(AnnotatedLine::RemoteThreadLine { thread_idx });
-                    }
+                    );
                 }
             }
         }
@@ -542,6 +537,29 @@ impl App {
         RemoteThreadIndex { by_file }
     }
 
+    /// Push one annotation for every rendered row in a remote thread, retaining
+    /// the comment that owns each header, body, separator, and footer row.
+    fn push_remote_thread_annotations(
+        annotations: &mut Vec<AnnotatedLine>,
+        thread_idx: usize,
+        thread: &crate::forge::remote_comments::RemoteReviewThread,
+        theme: &crate::theme::Theme,
+        width: usize,
+        render_markdown: bool,
+    ) {
+        for comment_idx in crate::ui::comment_panel::remote_thread_display_comment_indices(
+            theme,
+            thread,
+            width,
+            render_markdown,
+        ) {
+            annotations.push(AnnotatedLine::RemoteThreadLine {
+                thread_idx,
+                comment_idx,
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_remote_threads(
         annotations: &mut Vec<AnnotatedLine>,
@@ -562,17 +580,14 @@ impl App {
         };
         for thread_idx in thread_indices {
             if let Some(thread) = threads.get(*thread_idx) {
-                let n = crate::ui::comment_panel::remote_thread_display_lines(
-                    theme,
+                Self::push_remote_thread_annotations(
+                    annotations,
+                    *thread_idx,
                     thread,
+                    theme,
                     viewport_width.saturating_sub(1),
                     render_markdown,
                 );
-                for _ in 0..n {
-                    annotations.push(AnnotatedLine::RemoteThreadLine {
-                        thread_idx: *thread_idx,
-                    });
-                }
             }
         }
     }

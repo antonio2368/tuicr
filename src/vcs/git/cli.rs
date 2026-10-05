@@ -15,6 +15,7 @@ use crate::vcs::git::raw::{
     pair_metadata_with_patch, parse_raw_metadata_from_patch_output, parse_raw_patch_output,
     patch_text_from_raw_patch_output, split_patch_blocks,
 };
+use crate::vcs::whitespace::{WhitespaceComparison, materialize_diff};
 use crate::vcs::{
     ChangeKind, CommitInfo, DiffWhitespaceMode, ResolvedRevisionRange, RevisionDiffTarget,
     VcsBackend, VcsChangeStatus, VcsInfo,
@@ -31,7 +32,7 @@ use super::{
 // Untracked files larger than this are shown in the file list but their
 // content is not parsed: they are likely logs, dumps, or build artefacts.
 const MAX_UNTRACKED_FILE_SIZE: u64 = 10 * 1_024 * 1_024;
-const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 const COMMIT_FORMAT: &str = "--format=%H%x00%h%x00%an%x00%ct%x00%B%x1e";
 
 #[derive(Debug)]
@@ -90,11 +91,32 @@ impl GitCliBackend {
 
     fn get_cli_diff(
         &self,
+        args: Vec<String>,
+        include_untracked: bool,
+        old_source: GitContentSource<'_>,
+        new_source: GitContentSource<'_>,
+        highlighter: &SyntaxHighlighter,
+    ) -> Result<Vec<DiffFile>> {
+        materialize_diff(&self.whitespace_mode, |comparison| {
+            self.get_cli_diff_with_comparison(
+                args.clone(),
+                include_untracked,
+                old_source,
+                new_source,
+                highlighter,
+                comparison,
+            )
+        })
+    }
+
+    fn get_cli_diff_with_comparison(
+        &self,
         mut args: Vec<String>,
         include_untracked: bool,
         old_source: GitContentSource<'_>,
         new_source: GitContentSource<'_>,
         highlighter: &SyntaxHighlighter,
+        comparison: WhitespaceComparison,
     ) -> Result<Vec<DiffFile>> {
         // Paths and status come from Git's NUL-delimited raw records. Patch
         // headers remain display-only and may follow any user quoting/prefix
@@ -102,13 +124,13 @@ impl GitCliBackend {
         args.insert(1, "-z".to_string());
         args.insert(1, "--raw".to_string());
         args.insert(1, "--patch".to_string());
-        if self.whitespace_mode.ignores_all() {
+        if comparison.ignores_all() {
             args.insert(1, "--ignore-all-space".to_string());
         }
         let mut files = match run_git_diff_command(
             &self.root_path,
             args,
-            self.whitespace_mode.ignores_all(),
+            comparison.ignores_all(),
             highlighter,
         ) {
             Ok(files) => files,
@@ -338,11 +360,14 @@ impl VcsBackend for GitCliBackend {
 
         let (base_rev, newest_rev) = match &revision_range.diff_target {
             RevisionDiffTarget::CommitList => (
-                parent_rev_or_empty(&self.root_path, &revision_range.commit_ids[0]),
+                parent_rev_or_empty(&self.root_path, &revision_range.commit_ids[0])?,
                 revision_range.commit_ids.last().unwrap().clone(),
             ),
             RevisionDiffTarget::Explicit { base, head } => (
-                base.clone().unwrap_or_else(|| EMPTY_TREE_OID.to_string()),
+                match base {
+                    Some(base) => base.clone(),
+                    None => empty_tree_oid(&self.root_path)?,
+                },
                 head.clone(),
             ),
         };
@@ -388,7 +413,7 @@ impl VcsBackend for GitCliBackend {
             return Err(TuicrError::NoChanges);
         }
 
-        let base_rev = parent_rev_or_empty(&self.root_path, &commit_ids[0]);
+        let base_rev = parent_rev_or_empty(&self.root_path, &commit_ids[0])?;
         self.get_cli_diff(
             vec![
                 "diff".into(),
@@ -1172,11 +1197,18 @@ fn parse_commit_message(message: &str) -> (String, Option<String>) {
     (summary, body)
 }
 
-fn parent_rev_or_empty(workdir: &Path, commit_id: &str) -> String {
+fn empty_tree_oid(workdir: &Path) -> Result<String> {
+    // Command::output closes stdin. Hash empty tree bytes in the repository's
+    // object format without writing an object into the reviewed repository.
+    run_git_command(workdir, &["hash-object", "-t", "tree", "--stdin"])
+        .map(|oid| oid.trim().to_string())
+}
+
+fn parent_rev_or_empty(workdir: &Path, commit_id: &str) -> Result<String> {
     let parent_spec = format!("{commit_id}^");
     run_git_command(workdir, &["rev-parse", &parent_spec])
         .map(|rev| rev.trim().to_string())
-        .unwrap_or_else(|_| EMPTY_TREE_OID.to_string())
+        .or_else(|_| empty_tree_oid(workdir))
 }
 
 fn resolve_revision_range_cli(
@@ -1723,20 +1755,20 @@ mod tests {
         assert_eq!(
             summarize_files(cli_backend.get_working_tree_diff(&highlighter).unwrap()),
             summarize_files(
-                diff::get_working_tree_diff(&repo, DiffWhitespaceMode::Normal, &highlighter)
+                diff::get_working_tree_diff(&repo, &DiffWhitespaceMode::Normal, &highlighter)
                     .unwrap()
             )
         );
         assert_eq!(
             summarize_files(cli_backend.get_staged_diff(&highlighter).unwrap()),
             summarize_files(
-                diff::get_staged_diff(&repo, DiffWhitespaceMode::Normal, &highlighter).unwrap()
+                diff::get_staged_diff(&repo, &DiffWhitespaceMode::Normal, &highlighter).unwrap()
             )
         );
         assert_eq!(
             summarize_files(cli_backend.get_unstaged_diff(&highlighter).unwrap()),
             summarize_files(
-                diff::get_unstaged_diff(&repo, DiffWhitespaceMode::Normal, &highlighter).unwrap()
+                diff::get_unstaged_diff(&repo, &DiffWhitespaceMode::Normal, &highlighter).unwrap()
             )
         );
         assert_eq!(
@@ -1758,7 +1790,7 @@ mod tests {
                         vec![ids[1].clone()],
                         RevisionDiffTarget::CommitList,
                     ),
-                    DiffWhitespaceMode::Normal,
+                    &DiffWhitespaceMode::Normal,
                     &highlighter,
                 )
                 .unwrap()
@@ -1774,7 +1806,7 @@ mod tests {
                 diff::get_working_tree_with_commits_diff(
                     &repo,
                     &[ids[1].clone()],
-                    DiffWhitespaceMode::Normal,
+                    &DiffWhitespaceMode::Normal,
                     &highlighter,
                 )
                 .unwrap()
@@ -1849,7 +1881,7 @@ mod tests {
         let libgit2_files = diff::get_commit_range_diff(
             &repo,
             &libgit2_range,
-            DiffWhitespaceMode::Normal,
+            &DiffWhitespaceMode::Normal,
             &highlighter,
         )
         .expect("failed to get libgit2 range diff");

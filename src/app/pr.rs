@@ -37,7 +37,7 @@ impl App {
         self.vcs = Box::new(PrNoopVcs::new(self.vcs_info.clone()));
         self.session = session;
         self.diff_files = diff_files;
-        self.reset_persisted_session_tracking();
+        self.reset_persisted_session_tracking()?;
         self.diff_source = DiffSource::PullRequest(Box::new(pr_source));
         self.forge_backend = Some(backend);
         self.forge_repository = Some(key.repository.clone());
@@ -916,7 +916,7 @@ impl App {
         let Some(summary) = self.pr_tab.cursor_pr().cloned() else {
             return false;
         };
-        self.spawn_pr_open(&summary);
+        self.spawn_pr_open(&summary.repository, summary.number);
         true
     }
 
@@ -939,17 +939,30 @@ impl App {
         crate::forge::local_checkout_for_repo(root, repo)
     }
 
+    /// Reopen a persisted PR review from the Sessions tab.
+    ///
+    /// Routes through the same background fetch as the Pull Requests tab: a PR
+    /// diff comes from the forge, not the checkout, and re-fetching also picks
+    /// up commits pushed since the review was saved. `load_pr_session` then
+    /// reattaches the stored comments by head SHA.
+    pub fn resume_pr_session(&mut self, key: &crate::forge::traits::PrSessionKey) {
+        if self.pr_open_state.is_some() {
+            return;
+        }
+        self.spawn_pr_open(&key.repository, key.number);
+    }
+
     /// Kick off the background fetch for a PR open. The main thread keeps
     /// rendering and pumping events; the resulting `PrOpenEvent::Done` is
     /// drained in `poll_pr_open_events` where parsing happens and PR mode
     /// is entered.
-    fn spawn_pr_open(&mut self, summary: &crate::forge::traits::PullRequestSummary) {
+    fn spawn_pr_open(&mut self, repository: &crate::forge::traits::ForgeRepository, number: u64) {
         use crate::forge::pr_open::fetch_pr_data;
         use crate::forge::traits::PullRequestTarget;
 
         let request = PrOpenRequest {
-            repository: summary.repository.clone(),
-            pr_number: summary.number,
+            repository: repository.clone(),
+            pr_number: number,
             started_at: Instant::now(),
         };
         self.pr_open_state = Some(request.clone());
@@ -957,11 +970,11 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.pr_open_rx = Some(rx);
 
-        let summary_repo = summary.repository.clone();
-        let pr_number = summary.number;
+        let summary_repo = repository.clone();
+        let pr_number = number;
         // Resolve the local checkout up front so Azure DevOps can source its
         // diff from the clone when opening a PR from the selector.
-        let local_checkout = self.local_checkout_for(&summary.repository);
+        let local_checkout = self.local_checkout_for(repository);
         let show_pr_checks = self.show_pr_checks;
         let show_pr_comments = self.show_pr_comments;
         std::thread::spawn(move || {
@@ -1049,7 +1062,7 @@ impl App {
 
         let local_checkout = self.local_checkout_for(&request.repository);
         let highlighter = self.theme.syntax_highlighter();
-        let opened = prepare_open_pr(
+        let mut opened = prepare_open_pr(
             details.clone(),
             patches,
             commits,
@@ -1058,6 +1071,7 @@ impl App {
             local_checkout.as_deref(),
             highlighter,
         )?;
+        self.seed_configured_visibility(&mut opened.session);
         let opened = Self::opened_pr_with_persisted_session(opened)?;
         let backend = create_forge_backend(
             &request.repository,
@@ -1216,6 +1230,18 @@ impl App {
         true
     }
 
+    /// Seed a fresh PR session with the configured `pr_comments_visibility`
+    /// default. Callers seed before the persisted-session restore, which
+    /// replaces the fresh session wholesale, so a saved visibility wins.
+    pub(in crate::app) fn seed_configured_visibility(
+        &self,
+        session: &mut crate::model::ReviewSession,
+    ) {
+        if let Some(visibility) = self.initial_comments_visibility {
+            session.remote_comments_visibility = visibility;
+        }
+    }
+
     /// Abort an in-flight PR open. Drops the receiver so the eventual
     /// thread send becomes a no-op; clears the spinner state.
     pub fn cancel_pr_open(&mut self) -> bool {
@@ -1285,12 +1311,13 @@ impl App {
             summary.number.to_string(),
         );
         let highlighter = self.theme.syntax_highlighter();
-        let opened = open_pull_request(
+        let mut opened = open_pull_request(
             backend.as_ref(),
             target,
             local_checkout.as_deref(),
             highlighter,
         )?;
+        self.seed_configured_visibility(&mut opened.session);
         let opened = Self::opened_pr_with_persisted_session(opened)?;
         // Sync thread + summary fetch — tests assert on
         // `app.forge_review_threads`/`forge_review_summaries` immediately
