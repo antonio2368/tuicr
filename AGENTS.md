@@ -405,7 +405,7 @@ Summary: {optional overall notes}
 
 That is the default layout, not a fixed contract. The `[export]` section of `config.toml` lets a user reword or drop the intro line, the `Reviewing …` line, the comment-type legend, and either section heading. Parse the numbered comment list as the only part guaranteed to be present. See [docs/CONFIG.md](docs/CONFIG.md) for the keys.
 
-In pull request mode the header block also includes `URL:` and `Head:` lines identifying the pull request and the commit reviewed, and unresolved upstream threads follow under their own heading.
+In pull request mode the header block also includes `URL:` and `Head:` lines identifying the pull request and the commit reviewed, and unresolved upstream threads follow under their own heading. Every draft reply to a remote thread is a numbered item (see below). When the thread is in the export, a line `   - draft reply: see local comment #{n}` under it points to that item, and the thread is shown even when it is resolved or outdated. Submitted (locked) replies are not exported.
 
 ### Comment Types
 
@@ -422,6 +422,7 @@ Each comment is numbered and self-contained:
 
 - `{n}. **[TYPE]** \`{file}:{line}\` - {content}` (line comment)
 - `{n}. **[TYPE]** \`{file}\` - {content}` (file comment)
+- `{n}. **[TYPE]** \`{file}:{line}\` (reply to @{author}) - {content}` (draft reply to a remote thread by `{author}`; the thread itself is listed under the upstream threads heading when it is loaded)
 
 You can reference comments by number (e.g., "Regarding comment #2...").
 

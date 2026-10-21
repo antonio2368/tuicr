@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::io::Write as IoWrite;
 
@@ -11,9 +11,9 @@ use crate::error::{Result, TuicrError};
 use crate::forge::remote_comments::{
     PrCommentsVisibility, RemoteReviewThread, filter_threads, group_threads_by_path,
 };
-use crate::model::{CommentType, LineRange, LineSide, ReviewSession};
+use crate::model::{Comment, CommentType, LineRange, LineSide, ReviewSession};
 use crate::slug::short_sha;
-/// (file_path, line_range, side, comment_type, content, commit_id)
+/// (file_path, line_range, side, comment_type, content, commit_id, reply_suffix)
 type CommentEntry<'a> = (
     String,
     Option<LineRange>,
@@ -21,7 +21,31 @@ type CommentEntry<'a> = (
     String,
     &'a str,
     Option<&'a str>,
+    Option<String>,
 );
+
+/// Reply drafts that the export writes: only unlocked ones. A locked reply
+/// was already submitted and comes back as a remote comment.
+fn exportable_replies(session: &ReviewSession) -> impl Iterator<Item = &Comment> {
+    session.reply_comments.iter().filter(|c| !c.is_locked())
+}
+
+/// Ids of the remote threads that the export can show a draft under. The
+/// export only writes remote threads in PR mode, and a thread without a root
+/// comment writes nothing.
+fn attachable_thread_ids<'a>(
+    diff_source: &DiffSource,
+    remote_threads: &'a [RemoteReviewThread],
+) -> HashSet<&'a str> {
+    if !matches!(diff_source, DiffSource::PullRequest(_)) {
+        return HashSet::new();
+    }
+    remote_threads
+        .iter()
+        .filter(|t| t.root().is_some())
+        .map(|t| t.id.as_str())
+        .collect()
+}
 
 /// Generate markdown content from the review session.
 /// Returns the markdown string or an error if there are no comments.
@@ -38,7 +62,9 @@ pub fn generate_export_content(
     // we keep the existing behavior of erroring when nothing is to say.
     let has_remote = matches!(diff_source, DiffSource::PullRequest(_))
         && !filter_threads(remote_threads, PrCommentsVisibility::Unresolved).is_empty();
-    if !session.has_comments() && !has_remote {
+    // Locked replies are not exported, so they do not count as content.
+    let has_non_reply_comments = session.comment_count() > session.reply_comments.len();
+    if !has_non_reply_comments && exportable_replies(session).next().is_none() && !has_remote {
         return Err(TuicrError::NoComments);
     }
     Ok(generate_markdown(
@@ -362,6 +388,7 @@ fn generate_markdown(
             export_comment_type_label(&comment.comment_type, comment_types),
             &comment.content,
             None,
+            None,
         ));
     }
 
@@ -381,6 +408,7 @@ fn generate_markdown(
                 export_comment_type_label(&comment.comment_type, comment_types),
                 &comment.content,
                 comment.commit_id.as_deref(),
+                None,
             ));
         }
 
@@ -401,9 +429,46 @@ fn generate_markdown(
                     export_comment_type_label(&comment.comment_type, comment_types),
                     &comment.content,
                     comment.commit_id.as_deref(),
+                    None,
                 ));
             }
         }
+    }
+
+    // Every reply draft is a numbered item: the numbered list is the only part
+    // of the export an agent can rely on. A draft whose thread the remote
+    // section shows also gets a pointer to its number under that thread.
+    let attachable = attachable_thread_ids(diff_source, remote_threads);
+    let mut attached_numbers: HashMap<&str, usize> = HashMap::new();
+    for comment in exportable_replies(session) {
+        let target = comment.reply_to.as_deref();
+        if target.is_some_and(|t| attachable.contains(t.thread_id.as_str())) {
+            attached_numbers.insert(comment.id.as_str(), all_comments.len() + 1);
+        }
+        let path = target.and_then(|t| t.path.clone());
+        let line = target.and_then(|t| t.line);
+        let reply_suffix = match target.and_then(|t| t.root_author.as_deref()) {
+            Some(author) => format!(" (reply to @{author})"),
+            None => " (reply to thread)".to_string(),
+        };
+        let (file, line_range, side) = match (path, line) {
+            (Some(path), Some(line)) => (
+                path,
+                Some(LineRange::single(line)),
+                target.and_then(|t| t.side),
+            ),
+            (Some(path), None) => (path, None, None),
+            (None, _) => (review_comment_location.clone(), None, None),
+        };
+        all_comments.push((
+            file,
+            line_range,
+            side,
+            export_comment_type_label(&comment.comment_type, comment_types),
+            &comment.content,
+            None,
+            Some(reply_suffix),
+        ));
     }
 
     // Output numbered list. An empty header drops the heading but still marks
@@ -417,7 +482,7 @@ fn generate_markdown(
         }
         local_section_written = true;
     }
-    for (i, (file, line_range, side, comment_type, content, commit_id)) in
+    for (i, (file, line_range, side, comment_type, content, commit_id, reply_suffix)) in
         all_comments.iter().enumerate()
     {
         let number = i + 1;
@@ -445,6 +510,7 @@ fn generate_markdown(
             Some(sha) => format!(" (commit {})", short_sha(sha)),
             None => String::new(),
         };
+        let commit_suffix = format!("{commit_suffix}{}", reply_suffix.as_deref().unwrap_or(""));
         let marker = format!("{number}.");
         let continuation_indent = " ".repeat(marker.len() + 1);
         let mut content_lines = content.split('\n').map(|line| line.trim_end_matches('\r'));
@@ -475,8 +541,20 @@ fn generate_markdown(
 
     // PR-mode-only: include unresolved remote discussions grouped by file.
     if matches!(diff_source, DiffSource::PullRequest(_)) {
-        let unresolved: Vec<&RemoteReviewThread> =
-            filter_threads(remote_threads, PrCommentsVisibility::Unresolved);
+        // A thread with a draft reply is shown even when it is resolved or
+        // outdated, so the draft keeps its context.
+        let draft_thread_ids: HashSet<&str> = exportable_replies(session)
+            .filter_map(|c| c.reply_to.as_deref())
+            .map(|t| t.thread_id.as_str())
+            .collect();
+        let unresolved: Vec<&RemoteReviewThread> = remote_threads
+            .iter()
+            .filter(|t| {
+                draft_thread_ids.contains(t.id.as_str())
+                    || !filter_threads(std::slice::from_ref(t), PrCommentsVisibility::Unresolved)
+                        .is_empty()
+            })
+            .collect();
         if !unresolved.is_empty() {
             if local_section_written {
                 let _ = writeln!(md);
@@ -512,6 +590,16 @@ fn generate_markdown(
                             let _ =
                                 writeln!(md, "   - @{reply_author} - {body}", body = reply.body);
                         }
+                        for draft in exportable_replies(session).filter(|c| {
+                            c.reply_to
+                                .as_deref()
+                                .is_some_and(|t| t.thread_id == thread.id)
+                        }) {
+                            if let Some(number) = attached_numbers.get(draft.id.as_str()) {
+                                let _ =
+                                    writeln!(md, "   - draft reply: see local comment #{number}");
+                            }
+                        }
                         thread_n += 1;
                     }
                 }
@@ -526,6 +614,9 @@ fn generate_markdown(
 fn collect_used_comment_type_ids(session: &ReviewSession) -> HashSet<String> {
     let mut ids = HashSet::new();
     for c in &session.review_comments {
+        ids.insert(c.comment_type.id().to_string());
+    }
+    for c in exportable_replies(session) {
         ids.insert(c.comment_type.id().to_string());
     }
     for review in session.files.values() {
@@ -1894,6 +1985,219 @@ mod tests {
         let content = result.unwrap();
         assert!(content.contains("## Existing GitHub Comments"));
         assert!(content.contains("@alice - important"));
+    }
+
+    fn pr_session_empty() -> ReviewSession {
+        ReviewSession::new(
+            PathBuf::from("forge:github.com/agavra/tuicr"),
+            "abc1234deadbeef".to_string(),
+            Some("reviews".to_string()),
+            SessionDiffSource::PullRequest,
+        )
+    }
+
+    fn reply_draft(thread_id: &str, comment_type: CommentType, body: &str) -> Comment {
+        Comment::new(body.to_string(), comment_type, None).with_reply_to(
+            crate::model::comment::ReplyTarget {
+                thread_id: thread_id.to_string(),
+                root_comment_id: Some(format!("{thread_id}-root")),
+                path: Some("src/lib.rs".to_string()),
+                line: Some(42),
+                side: Some(LineSide::New),
+                root_author: Some("alice".to_string()),
+            },
+        )
+    }
+
+    #[test]
+    fn should_number_reply_draft_and_point_to_it_from_its_thread() {
+        // given a thread with a typed reply draft
+        let mut session = pr_session_empty();
+        session.reply_comments.push(reply_draft(
+            "a",
+            CommentType::from_id("note"),
+            "Done, thanks",
+        ));
+        let threads = vec![sample_remote_thread("a", "alice", "Simplify?", 42, false)];
+
+        // when
+        let markdown = generate_markdown(
+            &session,
+            &sample_pr_diff_source(),
+            &comment_types(),
+            &ExportConfig::default(),
+            &threads,
+            None,
+        );
+
+        // then the draft is a numbered item, and its thread points to it
+        assert!(
+            markdown.contains("1. **[NOTE]** `src/lib.rs:42` (reply to @alice) - Done, thanks"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("   - draft reply: see local comment #1"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn should_omit_type_prefix_for_untyped_reply_draft() {
+        // given an untyped reply draft
+        let mut session = pr_session_empty();
+        session
+            .reply_comments
+            .push(reply_draft("a", CommentType::None, "Fixed"));
+        let threads = vec![sample_remote_thread("a", "alice", "Simplify?", 42, false)];
+
+        // when
+        let markdown = generate_markdown(
+            &session,
+            &sample_pr_diff_source(),
+            &comment_types(),
+            &ExportConfig::default(),
+            &threads,
+            None,
+        );
+
+        // then
+        assert!(
+            markdown.contains("1. `src/lib.rs:42` (reply to @alice) - Fixed"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn should_show_resolved_thread_when_it_has_a_reply_draft() {
+        // given a resolved thread with a draft and a resolved one without
+        let mut session = pr_session_empty();
+        session
+            .reply_comments
+            .push(reply_draft("a", CommentType::from_id("note"), "Reopening"));
+        let threads = vec![
+            sample_remote_thread("a", "alice", "Resolved with draft", 42, true),
+            sample_remote_thread("b", "bob", "Resolved without", 99, true),
+        ];
+
+        // when
+        let markdown = generate_markdown(
+            &session,
+            &sample_pr_diff_source(),
+            &comment_types(),
+            &ExportConfig::default(),
+            &threads,
+            None,
+        );
+
+        // then
+        assert!(markdown.contains("Resolved with draft"), "{markdown}");
+        assert!(
+            markdown.contains("(reply to @alice) - Reopening"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("   - draft reply: see local comment #1"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("Resolved without"), "{markdown}");
+    }
+
+    #[test]
+    fn should_number_orphan_reply_draft_in_local_list() {
+        // given a draft whose thread is not among the loaded threads
+        let mut session = pr_session_empty();
+        session.reply_comments.push(reply_draft(
+            "gone",
+            CommentType::from_id("note"),
+            "Still valid",
+        ));
+        let threads = vec![sample_remote_thread("a", "alice", "Other", 5, false)];
+
+        // when
+        let markdown = generate_markdown(
+            &session,
+            &sample_pr_diff_source(),
+            &comment_types(),
+            &ExportConfig::default(),
+            &threads,
+            None,
+        );
+
+        // then
+        assert!(
+            markdown.contains("1. **[NOTE]** `src/lib.rs:42` (reply to @alice) - Still valid"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("(draft reply)"), "{markdown}");
+    }
+
+    #[test]
+    fn should_number_reply_draft_in_local_only_export() {
+        // given a local (non-PR) export with a reply draft and no threads
+        let mut session = pr_session_empty();
+        session
+            .reply_comments
+            .push(reply_draft("a", CommentType::None, "Reply text"));
+
+        // when
+        let markdown = generate_markdown(
+            &session,
+            &DiffSource::WorkingTree,
+            &comment_types(),
+            &ExportConfig::default(),
+            &[],
+            None,
+        );
+
+        // then no type prefix, location and root author are kept
+        assert!(
+            markdown.contains("1. `src/lib.rs:42` (reply to @alice) - Reply text"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn should_export_session_with_only_reply_draft() {
+        // given a session whose only content is a reply draft
+        let mut session = pr_session_empty();
+        session
+            .reply_comments
+            .push(reply_draft("a", CommentType::from_id("note"), "Only me"));
+
+        // when
+        let result = generate_export_content(
+            &session,
+            &sample_pr_diff_source(),
+            &comment_types(),
+            &ExportConfig::default(),
+            &[],
+            None,
+        );
+
+        // then
+        assert!(result.unwrap().contains("(reply to @alice) - Only me"));
+    }
+
+    #[test]
+    fn should_not_export_locked_reply_draft() {
+        // given a submitted reply
+        let mut session = pr_session_empty();
+        let mut reply = reply_draft("a", CommentType::from_id("note"), "Sent already");
+        reply.lifecycle_state = crate::model::comment::CommentLifecycleState::Submitted;
+        session.reply_comments.push(reply);
+
+        // when
+        let result = generate_export_content(
+            &session,
+            &sample_pr_diff_source(),
+            &comment_types(),
+            &ExportConfig::default(),
+            &[],
+            None,
+        );
+
+        // then there is nothing to export
+        assert!(result.is_err());
     }
 
     #[test]
