@@ -103,6 +103,20 @@ fn gl_project_path(owner: &str, name: &str) -> String {
     format!("{}/{}", owner, name).replace('/', "%2F")
 }
 
+/// Percent-encode one path segment (discussion ids are hex, so this is a
+/// no-op in practice; it keeps the endpoint safe for odd ids).
+fn gl_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Percent-encode a file path for use in GitLab repository file API endpoints.
 fn gl_encode_file_path(path: &str) -> String {
     path.replace('/', "%2F")
@@ -521,16 +535,15 @@ where
         Ok(content.lines().count() as u32)
     }
 
+    fn supports_thread_replies(&self) -> bool {
+        true
+    }
+
     fn create_review(
         &self,
         pr: &PullRequestDetails,
         request: CreateReviewRequest<'_>,
     ) -> Result<GhCreateReviewResponse> {
-        if !request.replies.is_empty() {
-            return Err(TuicrError::UnsupportedOperation(
-                "GitLab: replies to threads are not supported yet".to_string(),
-            ));
-        }
         match request.event {
             SubmitEvent::Comment
             | SubmitEvent::Approve
@@ -706,6 +719,54 @@ where
                 })
             {
                 first_discussion_id = Some(id);
+            }
+        }
+
+        // Replies go after the inline discussions and before approve or
+        // request-changes, so the approval stays last. GitLab has no rollback:
+        // a failure reports what is already posted so a retry can avoid
+        // duplicates.
+        for (index, reply) in request.replies.iter().enumerate() {
+            let discussion = gl_encode_path_segment(&reply.thread_id);
+            let (endpoint, body_json) = if is_draft {
+                (
+                    format!(
+                        "projects/{}/merge_requests/{}/draft_notes",
+                        project, pr.number
+                    ),
+                    serde_json::to_string(&serde_json::json!({
+                        "note": reply.body,
+                        "in_reply_to_discussion_id": reply.thread_id,
+                    }))?,
+                )
+            } else {
+                (
+                    format!(
+                        "projects/{}/merge_requests/{}/discussions/{}/notes",
+                        project, pr.number, discussion
+                    ),
+                    serde_json::to_string(&serde_json::json!({ "body": reply.body }))?,
+                )
+            };
+            let mut args = vec![
+                "api".to_string(),
+                endpoint,
+                "--method".to_string(),
+                "POST".to_string(),
+                "--header".to_string(),
+                "Content-Type: application/json".to_string(),
+                "--input".to_string(),
+                "-".to_string(),
+            ];
+            args.extend(Self::api_hostname_args(&pr.repository));
+            if let Err(err) = self.runner.run_with_stdin(&args, &body_json) {
+                let cause = map_create_notes_error(err, &pr.repository.host);
+                return Err(TuicrError::Forge(format!(
+                    "GitLab: reply to {} failed ({cause}). Already posted: {} inline comment(s) and {} reply(ies). Nothing was rolled back; do not resubmit those.",
+                    reply.location_label(),
+                    request.comments.len(),
+                    index,
+                )));
             }
         }
 
@@ -1224,6 +1285,8 @@ mod tests {
     struct RecordingRunner {
         calls: RefCell<Vec<(Vec<String>, Option<String>)>>,
         responses: RefCell<Vec<String>>,
+        /// `run_with_stdin` fails when its stdin contains this text.
+        fail_stdin_containing: Option<String>,
     }
 
     impl RecordingRunner {
@@ -1231,6 +1294,7 @@ mod tests {
             Self {
                 calls: RefCell::new(Vec::new()),
                 responses: RefCell::new(responses),
+                fail_stdin_containing: None,
             }
         }
     }
@@ -1251,6 +1315,14 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push((args.to_vec(), Some(stdin.to_string())));
+            if let Some(needle) = &self.fail_stdin_containing
+                && stdin.contains(needle.as_str())
+            {
+                return Err(GlabCommandError::Failed {
+                    status: Some(1),
+                    stderr: "boom".to_string(),
+                });
+            }
             let resp = self
                 .responses
                 .borrow_mut()
@@ -2305,5 +2377,217 @@ mod tests {
     fn should_reject_empty_target() {
         assert!(parse_pull_request_target_gitlab("").is_err());
         assert!(parse_pull_request_target_gitlab("  ").is_err());
+    }
+
+    fn reply_to(thread_id: &str, body: &str) -> crate::forge::submit::ReplyComment {
+        crate::forge::submit::ReplyComment {
+            thread_id: thread_id.to_string(),
+            root_comment_id: None,
+            body: body.to_string(),
+            comment_id: "r1".to_string(),
+            path: Some("src/lib.rs".to_string()),
+            line: Some(9),
+        }
+    }
+
+    fn inline_at(line: u32, body: &str) -> InlineComment {
+        InlineComment {
+            path: "src/lib.rs".into(),
+            line,
+            side: GhSide::Right,
+            counterpart_line: None,
+            start_line: None,
+            start_side: None,
+            range_anchors: None,
+            old_path: None,
+            body: body.to_string(),
+            comment_id: format!("c{line}"),
+        }
+    }
+
+    #[test]
+    fn should_report_thread_reply_support() {
+        // given a GitLab backend
+        let backend =
+            GitLabGlabBackend::with_runner(None, RecordingRunner::new_with_responses(vec![]));
+        // then it supports replies
+        assert!(backend.supports_thread_replies());
+    }
+
+    #[test]
+    fn should_post_reply_to_discussion_notes_endpoint() {
+        // given a reply draft and the Comment event
+        let repo = ForgeRepository::gitlab("gitlab.com", "owner", "repo");
+        let pr = make_pr_details(repo.clone());
+        let replies = [reply_to("abc123", "[NOTE] thanks")];
+        let backend = GitLabGlabBackend::with_runner(
+            Some(repo),
+            RecordingRunner::new_with_responses(vec!["{}".to_string()]),
+        );
+        // when the review is created
+        backend
+            .create_review(
+                &pr,
+                CreateReviewRequest {
+                    event: crate::forge::submit::SubmitEvent::Comment,
+                    commit_id: "headsha1",
+                    body: "",
+                    comments: &[],
+                    replies: &replies,
+                },
+            )
+            .unwrap();
+        // then one note is posted to the discussion
+        let calls = backend.runner.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        let (args, stdin) = &calls[0];
+        assert!(
+            args.contains(
+                &"projects/owner%2Frepo/merge_requests/42/discussions/abc123/notes".to_string()
+            ),
+            "unexpected args: {args:?}"
+        );
+        let body: serde_json::Value = serde_json::from_str(stdin.as_ref().unwrap()).unwrap();
+        assert_eq!(body["body"], "[NOTE] thanks");
+    }
+
+    #[test]
+    fn should_use_same_endpoint_for_reply_to_individual_note_thread() {
+        // given a reply to a general (individual note) thread with no path
+        let repo = ForgeRepository::gitlab("gitlab.com", "owner", "repo");
+        let pr = make_pr_details(repo.clone());
+        let mut reply = reply_to("def456", "hello");
+        reply.path = None;
+        reply.line = None;
+        let replies = [reply];
+        let backend = GitLabGlabBackend::with_runner(
+            Some(repo),
+            RecordingRunner::new_with_responses(vec!["{}".to_string()]),
+        );
+        // when
+        backend
+            .create_review(
+                &pr,
+                CreateReviewRequest {
+                    event: crate::forge::submit::SubmitEvent::Comment,
+                    commit_id: "headsha1",
+                    body: "",
+                    comments: &[],
+                    replies: &replies,
+                },
+            )
+            .unwrap();
+        // then it uses the discussion notes endpoint
+        let calls = backend.runner.calls.borrow();
+        assert!(
+            calls[0]
+                .0
+                .iter()
+                .any(|a| a.ends_with("/discussions/def456/notes"))
+        );
+    }
+
+    #[test]
+    fn should_post_reply_as_draft_note_with_in_reply_to_discussion_id() {
+        // given a reply and the Draft event
+        let repo = ForgeRepository::gitlab("gitlab.com", "owner", "repo");
+        let pr = make_pr_details(repo.clone());
+        let replies = [reply_to("abc123", "draft reply")];
+        let backend = GitLabGlabBackend::with_runner(
+            Some(repo),
+            RecordingRunner::new_with_responses(vec!["{}".to_string()]),
+        );
+        // when
+        backend
+            .create_review(
+                &pr,
+                CreateReviewRequest {
+                    event: crate::forge::submit::SubmitEvent::Draft,
+                    commit_id: "headsha1",
+                    body: "",
+                    comments: &[],
+                    replies: &replies,
+                },
+            )
+            .unwrap();
+        // then a draft note is posted
+        let calls = backend.runner.calls.borrow();
+        let (args, stdin) = &calls[0];
+        assert!(args.contains(&"projects/owner%2Frepo/merge_requests/42/draft_notes".to_string()));
+        let body: serde_json::Value = serde_json::from_str(stdin.as_ref().unwrap()).unwrap();
+        assert_eq!(body["note"], "draft reply");
+        assert_eq!(body["in_reply_to_discussion_id"], "abc123");
+    }
+
+    #[test]
+    fn should_post_replies_after_inline_comments_and_before_approve() {
+        // given an inline comment, a reply, and the Approve event
+        let repo = ForgeRepository::gitlab("gitlab.com", "owner", "repo");
+        let pr = make_pr_details(repo.clone());
+        let replies = [reply_to("abc123", "reply")];
+        let backend = GitLabGlabBackend::with_runner(
+            Some(repo),
+            RecordingRunner::new_with_responses(vec![
+                r#"{"id":"d1"}"#.to_string(),
+                "{}".to_string(),
+                "{}".to_string(),
+            ]),
+        );
+        // when
+        backend
+            .create_review(
+                &pr,
+                CreateReviewRequest {
+                    event: crate::forge::submit::SubmitEvent::Approve,
+                    commit_id: "headsha1",
+                    body: "",
+                    comments: &[inline_at(15, "inline")],
+                    replies: &replies,
+                },
+            )
+            .unwrap();
+        // then the order is inline, reply, approve
+        let calls = backend.runner.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].0[1].ends_with("/merge_requests/42/discussions"));
+        assert!(calls[1].0[1].ends_with("/discussions/abc123/notes"));
+        assert!(calls[2].0[1].ends_with("/merge_requests/42/approve"));
+    }
+
+    #[test]
+    fn should_name_reply_location_and_posted_counts_when_reply_fails() {
+        // given two replies, the second of which fails, after one inline comment
+        let repo = ForgeRepository::gitlab("gitlab.com", "owner", "repo");
+        let pr = make_pr_details(repo.clone());
+        let mut second = reply_to("zzz999", "FAILME");
+        second.path = Some("src/other.rs".to_string());
+        second.line = Some(3);
+        let replies = [reply_to("abc123", "ok reply"), second];
+        let mut runner = RecordingRunner::new_with_responses(vec![
+            r#"{"id":"d1"}"#.to_string(),
+            "{}".to_string(),
+        ]);
+        runner.fail_stdin_containing = Some("FAILME".to_string());
+        let backend = GitLabGlabBackend::with_runner(Some(repo), runner);
+        // when
+        let err = backend
+            .create_review(
+                &pr,
+                CreateReviewRequest {
+                    event: crate::forge::submit::SubmitEvent::Comment,
+                    commit_id: "headsha1",
+                    body: "",
+                    comments: &[inline_at(15, "inline")],
+                    replies: &replies,
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        // then the error names the location and what was already posted
+        assert!(err.contains("src/other.rs:3"), "{err}");
+        assert!(
+            err.contains("1 inline comment(s) and 1 reply(ies)"),
+            "{err}"
+        );
     }
 }

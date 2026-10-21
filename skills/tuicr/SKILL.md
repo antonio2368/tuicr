@@ -263,8 +263,8 @@ tuicr review add --session gh:owner/repo/pr/123 \
 `--reply-to` cannot be combined with `--target-file`, `--line`, `--end-line`, or
 `--side`. In JSON use `{"reply_to":"<id>","content":"..."}`. The reply is a local
 draft until the user submits the review. `review comments` lists replies after
-the other comments, with a `reply_to` object. If the forge does not support
-replies yet, `--reply-to` fails; use a normal comment then.
+the other comments, with a `reply_to` object. Only GitHub and GitLab support
+replies; on other forges `--reply-to` fails, so use a normal comment there.
 
 ## Legacy Export Output
 

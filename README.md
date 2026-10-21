@@ -144,10 +144,13 @@ When you're done reviewing, send your comments wherever the work continues.
 on the right lines as a real PR review. Review-level comments become the review summary.
 Requires `gh` authenticated to the repo.
 
-Replies to existing review threads are supported on GitHub only. They post in the same review,
-through a pending review plus one reply per thread. If any reply fails, tuicr deletes the pending
-review, so nothing is half-published. GitLab, Gitea, Bitbucket, Azure DevOps, and Gerrit refuse a
-reply draft for now.
+Replies to existing review threads are supported on GitHub and GitLab. On GitHub they post in the
+same review, through a pending review plus one reply per thread. If any reply fails, tuicr deletes
+the pending review, so nothing is half-published. On GitLab each reply is a note on the thread's
+discussion (a draft note for the Draft event), posted after the inline comments and before
+approval. GitLab has no rollback: if a reply fails, the error lists what was already posted.
+Only GitHub and GitLab support replies to threads: Gitea, Bitbucket, Azure DevOps, and Gerrit
+refuse a reply draft.
 
 ### To GitLab
 
@@ -319,7 +322,7 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `n` / `N` | Next / previous search match (wraps); matches stay highlighted — `Esc` clears |
 | `i` / `e` (file tree) | Filter files in / out by regex; narrows the tree **and** the diff |
 | `I` / `E` (file tree) | Clear the include / exclude filter |
-| `c` / `C` | Add line / file comment; `c` on a remote review thread (GitHub) replies to it |
+| `c` / `C` | Add line / file comment; `c` on a remote review thread (GitHub, GitLab) replies to it |
 | `s` | Add an editable GitHub-style fenced `suggestion` for the focused source line; `s` on a remote thread replies with a suggestion for the thread's line |
 | `v` / `V` | Visual mode (range comment) |
 | `s` (visual mode) | Add an editable suggestion for selected contiguous source lines |

@@ -151,8 +151,9 @@ In a pull request review, `c` on any row of a remote review thread opens a reply
 editor inside that thread. `s` does the same with a `suggestion` block for the
 thread's line when that line is in the diff. The reply stays a local draft, shown
 after the last remote comment, until `:submit` posts it with the review. `i`,
-`dd` and `Y` work on the draft like on any other comment. Only GitHub supports
-replies today; other forges show a message instead.
+`dd` and `Y` work on the draft like on any other comment. Only GitHub and GitLab
+support replies to threads. On Gitea, Bitbucket, Azure DevOps and Gerrit, `c` on
+a thread row shows a message instead.
 
 A thread with a draft stays visible when `:comments` would hide it (muted). When
 the thread is not on screen (not loaded, deleted, or its line is not in a displayed

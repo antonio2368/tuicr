@@ -365,9 +365,18 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 InputMode::Normal if app.cursor_on_reply_draft() => Cow::Borrowed(
                     "   i edit \u{00b7} dd delete \u{00b7} Y copy \u{00b7} c reply \u{00b7} j/k scroll \u{00b7} ? help",
                 ),
-                InputMode::Normal if app.cursor_on_remote_thread() => Cow::Borrowed(
-                    "   c reply \u{00b7} s suggest reply \u{00b7} Y copy \u{00b7} j/k scroll \u{00b7} ? help",
-                ),
+                // Only forges that can reply (GitHub, GitLab) advertise it.
+                InputMode::Normal
+                    if app.cursor_on_remote_thread()
+                        && app
+                            .forge_backend
+                            .as_ref()
+                            .is_some_and(|backend| backend.supports_thread_replies()) =>
+                {
+                    Cow::Borrowed(
+                        "   c reply \u{00b7} s suggest reply \u{00b7} Y copy \u{00b7} j/k scroll \u{00b7} ? help",
+                    )
+                }
                 InputMode::Normal => Cow::Borrowed(
                     "   j/k scroll \u{00b7} {/} file \u{00b7} m/M comment \u{00b7} r file \u{00b7} R hunk \u{00b7} c comment \u{00b7} s suggest \u{00b7} ? help",
                 ),

@@ -133,7 +133,9 @@ submit. Replies to a resolved thread are accepted with a warning on stderr.
 
 - the id is not in the snapshot (run `tuicr review threads`);
 - the session is a local session (replies exist only in PR sessions);
-- the forge does not support thread replies yet (the snapshot records this).
+- the forge does not support thread replies (the snapshot records this). Only
+  GitHub and GitLab support them; Gitea, Bitbucket, Azure DevOps and Gerrit do
+  not.
 
 ## Delete and clear comments
 
