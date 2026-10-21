@@ -203,7 +203,42 @@ fn collect_pending_comments(app: &App) -> Vec<PendingComment<'_>> {
         }
     }
 
+    // Reply drafts to remote threads are PR-scoped, not file-scoped: they
+    // form their own group after the line comments.
+    for comment in &app.session.reply_comments {
+        let target = comment.reply_to.as_deref();
+        let location = reply_location(target);
+        let source_path = target
+            .and_then(|target| target.path.as_deref())
+            .map(Path::new);
+        push_if_pending(
+            &mut pending,
+            location,
+            comment,
+            source_path,
+            Some(SummaryCommentTarget::Reply {
+                comment_id: comment.id.clone(),
+            }),
+        );
+    }
+
     pending
+}
+
+/// `reply to @alice on src/lib.rs:42`, from the anchor stored on the draft.
+fn reply_location(target: Option<&crate::model::comment::ReplyTarget>) -> String {
+    let Some(target) = target else {
+        return "Reply".to_string();
+    };
+    let author = target
+        .root_author
+        .as_deref()
+        .map_or(String::new(), |author| format!(" to @{author}"));
+    match (&target.path, target.line) {
+        (Some(path), Some(line)) => format!("Reply{author} on {path}:{line}"),
+        (Some(path), None) => format!("Reply{author} on {path}"),
+        _ => format!("Reply{author} (review)"),
+    }
 }
 
 fn push_if_pending<'a>(
@@ -750,6 +785,36 @@ mod tests {
             review_pos < line_pos && line_pos < file_pos,
             "popup: {text}"
         );
+    }
+
+    #[test]
+    fn should_list_reply_drafts_after_line_comments_in_summary() {
+        // given a line comment and a reply draft to a remote thread
+        let (mut app, _path, _ids) = app_with_line_comments(&["a line note"]);
+        app.session.reply_comments.push(
+            Comment::new("my reply".to_string(), CommentType::from_id("issue"), None)
+                .with_reply_to(crate::model::comment::ReplyTarget {
+                    thread_id: "PRRT_1".to_string(),
+                    root_comment_id: None,
+                    path: Some("src/lib.rs".to_string()),
+                    line: Some(11),
+                    side: None,
+                    root_author: Some("alice".to_string()),
+                }),
+        );
+        // when
+        let pending = collect_pending_comments(&app);
+        // then the reply is its own group, last, and can be jumped to
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[1].location, "Reply to @alice on src/lib.rs:11");
+        assert!(matches!(
+            pending[1].target,
+            Some(SummaryCommentTarget::Reply { .. })
+        ));
+        let text = buffer_text(&draw_summary(&mut app, 120, 30));
+        assert!(text.contains("Pending Comments (2)"), "popup: {text}");
+        assert!(text.contains("[ISSUE] Reply to @alice on src/lib.rs:11"));
+        assert!(text.contains("my reply"));
     }
 
     #[test]

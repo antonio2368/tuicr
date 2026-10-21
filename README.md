@@ -319,8 +319,8 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `n` / `N` | Next / previous search match (wraps); matches stay highlighted — `Esc` clears |
 | `i` / `e` (file tree) | Filter files in / out by regex; narrows the tree **and** the diff |
 | `I` / `E` (file tree) | Clear the include / exclude filter |
-| `c` / `C` | Add line / file comment |
-| `s` | Add an editable GitHub-style fenced `suggestion` for the focused source line |
+| `c` / `C` | Add line / file comment; `c` on a remote review thread (GitHub) replies to it |
+| `s` | Add an editable GitHub-style fenced `suggestion` for the focused source line; `s` on a remote thread replies with a suggestion for the thread's line |
 | `v` / `V` | Visual mode (range comment) |
 | `s` (visual mode) | Add an editable suggestion for selected contiguous source lines |
 | `↑` / `↓` (comment editor) | Move to the previous / next text line |

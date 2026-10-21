@@ -526,38 +526,41 @@ pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
         }
     }
 
+    // Reply drafts whose thread is not shown render as standalone boxes.
+    let mut reply_placement = crate::ui::diff_view::append_orphan_replies(
+        app,
+        &mut lines,
+        &mut line_idx,
+        ctx.current_line_idx,
+    );
+
     // Render remote review-level threads (general MR notes, line: None).
-    {
-        use crate::forge::remote_comments::{PrCommentsVisibility, RemoteCommentSide};
-        let _ = RemoteCommentSide::Right; // ensure import is used
-        let visibility = app.session.remote_comments_visibility;
-        if !matches!(visibility, PrCommentsVisibility::Hide) {
-            for thread in &app.forge_review_threads {
-                if thread.line.is_some() {
-                    continue; // inline threads are rendered in-diff
-                }
-                let Some(muted) = visibility.render_decision(thread) else {
-                    continue;
-                };
-                let thread_lines = comment_panel::format_remote_thread_lines(
-                    &app.theme,
-                    thread,
-                    muted,
-                    app.forge_kind(),
-                    ctx.panel_width.saturating_sub(1),
-                    app.render_markdown,
-                );
-                for mut comment_line in thread_lines {
-                    let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-                    comment_line.spans.insert(
-                        0,
-                        Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                    );
-                    lines.push(comment_line);
-                    line_idx += 1;
-                }
-            }
+    for thread in &app.forge_review_threads {
+        if thread.line.is_some() {
+            continue; // inline threads are rendered in-diff
         }
+        let Some(muted) = app.thread_render_decision(thread) else {
+            continue;
+        };
+        if let Some(placement) = crate::ui::diff_view::append_remote_thread(
+            app,
+            thread,
+            muted,
+            &mut lines,
+            &mut line_idx,
+            ctx.current_line_idx,
+        ) {
+            reply_placement = Some(placement);
+        }
+    }
+    if let Some(placement) = reply_placement {
+        comment_cursor_logical_line = Some(placement.cursor_line);
+        comment_cursor_column = placement.cursor_column;
+        comment_input_box_range = Some((
+            placement.box_start,
+            placement.box_start + placement.box_len.saturating_sub(1),
+        ));
+        annotation_offset = Some((placement.box_start, placement.box_len, placement.replaced));
     }
 
     if is_review_comment_mode && app.editing_comment_id.is_none() {
@@ -1504,7 +1507,7 @@ fn render_context_line_side_by_side(
         line_idx = new_line_idx;
         cursor_info_out = cursor_info;
         if let Some(file) = ctx.app.diff_files.get(file_idx) {
-            line_idx = add_remote_threads_to_line(
+            let (new_line_idx, thread_cursor_info) = add_remote_threads_to_line(
                 new_ln,
                 LineSide::New,
                 ctx,
@@ -1512,6 +1515,10 @@ fn render_context_line_side_by_side(
                 line_idx,
                 lines,
             );
+            line_idx = new_line_idx;
+            if thread_cursor_info.is_some() {
+                cursor_info_out = thread_cursor_info;
+            }
         }
     }
 
@@ -1675,7 +1682,7 @@ fn render_deletion_addition_pair_side_by_side(
                 cursor_info_out = cursor_info;
             }
             if let Some(file) = ctx.app.diff_files.get(file_idx) {
-                line_idx = add_remote_threads_to_line(
+                let (new_line_idx, thread_cursor_info) = add_remote_threads_to_line(
                     old_ln,
                     LineSide::Old,
                     ctx,
@@ -1683,6 +1690,10 @@ fn render_deletion_addition_pair_side_by_side(
                     line_idx,
                     lines,
                 );
+                line_idx = new_line_idx;
+                if thread_cursor_info.is_some() {
+                    cursor_info_out = thread_cursor_info;
+                }
             }
         }
 
@@ -1704,7 +1715,7 @@ fn render_deletion_addition_pair_side_by_side(
                 cursor_info_out = cursor_info;
             }
             if let Some(file) = ctx.app.diff_files.get(file_idx) {
-                line_idx = add_remote_threads_to_line(
+                let (new_line_idx, thread_cursor_info) = add_remote_threads_to_line(
                     new_ln,
                     LineSide::New,
                     ctx,
@@ -1712,6 +1723,10 @@ fn render_deletion_addition_pair_side_by_side(
                     line_idx,
                     lines,
                 );
+                line_idx = new_line_idx;
+                if thread_cursor_info.is_some() {
+                    cursor_info_out = thread_cursor_info;
+                }
             }
         }
     }
@@ -1804,7 +1819,7 @@ fn render_standalone_addition_side_by_side(
         line_idx = new_line_idx;
         cursor_info_out = cursor_info;
         if let Some(file) = ctx.app.diff_files.get(file_idx) {
-            line_idx = add_remote_threads_to_line(
+            let (new_line_idx, thread_cursor_info) = add_remote_threads_to_line(
                 new_ln,
                 LineSide::New,
                 ctx,
@@ -1812,6 +1827,10 @@ fn render_standalone_addition_side_by_side(
                 line_idx,
                 lines,
             );
+            line_idx = new_line_idx;
+            if thread_cursor_info.is_some() {
+                cursor_info_out = thread_cursor_info;
+            }
         }
     }
 
@@ -1864,7 +1883,7 @@ fn render_commit_message_line_side_by_side(
         line_idx = new_line_idx;
         cursor_info_out = cursor_info;
         if let Some(file) = ctx.app.diff_files.get(file_idx) {
-            line_idx = add_remote_threads_to_line(
+            let (new_line_idx, thread_cursor_info) = add_remote_threads_to_line(
                 new_ln,
                 LineSide::New,
                 ctx,
@@ -1872,6 +1891,10 @@ fn render_commit_message_line_side_by_side(
                 line_idx,
                 lines,
             );
+            line_idx = new_line_idx;
+            if thread_cursor_info.is_some() {
+                cursor_info_out = thread_cursor_info;
+            }
         }
     }
 
@@ -1987,15 +2010,12 @@ fn add_remote_threads_to_line(
     file_path: &std::path::Path,
     mut line_idx: usize,
     lines: &mut Vec<Line>,
-) -> usize {
-    use crate::forge::remote_comments::{PrCommentsVisibility, RemoteCommentSide};
-    let visibility = ctx.app.session.remote_comments_visibility;
-    if matches!(visibility, PrCommentsVisibility::Hide) {
-        return line_idx;
-    }
+) -> (usize, Option<SideBySideCursorInfo>) {
+    use crate::forge::remote_comments::RemoteCommentSide;
+    let mut cursor_info_out = None;
     let target_path = file_path.to_string_lossy();
     for thread in &ctx.app.forge_review_threads {
-        let Some(muted) = visibility.render_decision(thread) else {
+        let Some(muted) = ctx.app.thread_render_decision(thread) else {
             continue;
         };
         if thread.path != *target_path {
@@ -2014,23 +2034,22 @@ fn add_remote_threads_to_line(
         if !matches_side {
             continue;
         }
-        let thread_lines = comment_panel::format_remote_thread_lines(
-            ctx.theme,
+        let box_top_row = line_idx;
+        if let Some(placement) = crate::ui::diff_view::append_remote_thread(
+            ctx.app,
             thread,
             muted,
-            ctx.app.forge_kind(),
-            ctx.panel_width.saturating_sub(1),
-            ctx.app.render_markdown,
-        );
-        let box_top_row = line_idx;
-        for mut comment_line in thread_lines {
-            let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-            comment_line.spans.insert(
-                0,
-                Span::styled(indicator, styles::current_line_indicator_style(ctx.theme)),
-            );
-            lines.push(comment_line);
-            line_idx += 1;
+            lines,
+            &mut line_idx,
+            ctx.current_line_idx,
+        ) {
+            cursor_info_out = Some((
+                placement.cursor_line,
+                placement.cursor_column,
+                placement.box_start,
+                placement.box_start + placement.box_len.saturating_sub(1),
+                placement.replaced,
+            ));
         }
         crate::ui::diff_view::push_comment_bar(
             &mut ctx.comment_bars.borrow_mut(),
@@ -2038,7 +2057,7 @@ fn add_remote_threads_to_line(
             Some(crate::model::LineRange::single(thread_line)),
         );
     }
-    line_idx
+    (line_idx, cursor_info_out)
 }
 
 fn add_comments_to_line(

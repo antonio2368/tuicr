@@ -321,6 +321,10 @@ impl App {
                 let comment = self.session.review_comments.get(*comment_idx)?;
                 Some(Cow::Borrowed(comment.content.as_str()))
             }
+            AnnotatedLine::ReplyDraft { reply_idx } => {
+                let comment = self.session.reply_comments.get(*reply_idx)?;
+                Some(Cow::Borrowed(comment.content.as_str()))
+            }
             AnnotatedLine::RemoteReviewSummaryLine { summary_idx } => {
                 let summary = self.forge_review_summaries.get(*summary_idx)?;
                 let author = summary.author.as_deref().unwrap_or("unknown");

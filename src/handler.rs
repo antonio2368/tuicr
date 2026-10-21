@@ -1916,6 +1916,11 @@ pub fn handle_diff_action(app: &mut App, action: Action) {
             }
         }
         Action::AddSuggestion => {
+            // On a remote thread row, `s` replies with a suggestion for the
+            // thread's line.
+            if app.reply_to_thread_at_cursor(true) {
+                return;
+            }
             if !app.enter_suggestion_for_current_line() {
                 app.set_message("Move cursor to a source diff line to add a suggestion");
             }
@@ -2015,6 +2020,10 @@ fn handle_shared_normal_action(app: &mut App, action: Action) {
         Action::EnterCommandMode => app.enter_command_mode(),
         Action::EnterSearchMode => app.enter_search_mode(),
         Action::AddLineComment => {
+            // On a remote thread row, `c` replies to that thread.
+            if app.reply_to_thread_at_cursor(false) {
+                return;
+            }
             let line = app.get_line_at_cursor();
             if line.is_some() {
                 app.enter_comment_mode(false, line);

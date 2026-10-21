@@ -360,6 +360,14 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 InputMode::Normal if app.focused_panel == FocusedPanel::FileList => Cow::Borrowed(
                     "   j/k move \u{00b7} \u{21b5} open \u{00b7} i/e filter \u{00b7} I/E clear \u{00b7} / search \u{00b7} r reviewed",
                 ),
+                // On a reply draft the keys are about the draft; on a remote
+                // thread row they are about replying.
+                InputMode::Normal if app.cursor_on_reply_draft() => Cow::Borrowed(
+                    "   i edit \u{00b7} dd delete \u{00b7} Y copy \u{00b7} c reply \u{00b7} j/k scroll \u{00b7} ? help",
+                ),
+                InputMode::Normal if app.cursor_on_remote_thread() => Cow::Borrowed(
+                    "   c reply \u{00b7} s suggest reply \u{00b7} Y copy \u{00b7} j/k scroll \u{00b7} ? help",
+                ),
                 InputMode::Normal => Cow::Borrowed(
                     "   j/k scroll \u{00b7} {/} file \u{00b7} m/M comment \u{00b7} r file \u{00b7} R hunk \u{00b7} c comment \u{00b7} s suggest \u{00b7} ? help",
                 ),

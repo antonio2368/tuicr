@@ -143,6 +143,7 @@ impl App {
             self.comment_type = self.default_comment_type();
             self.comment_is_review_level = false;
             self.comment_is_file_level = false;
+            self.comment_reply_to = None;
             self.visual_selection = None;
         } else {
             self.set_warning("Invalid visual selection");
@@ -213,7 +214,7 @@ impl App {
                 // A following file header still prevents cross-file ranges.
                 None if matches!(
                     &self.line_annotations[idx],
-                    AnnotatedLine::RemoteThreadLine { .. }
+                    AnnotatedLine::RemoteThreadLine { .. } | AnnotatedLine::ReplyDraft { .. }
                 ) => {}
                 None => return false,
             }
@@ -280,12 +281,31 @@ impl App {
         }
     }
 
+    /// Source text of the line a remote thread is anchored on, when that line
+    /// is in the diff. Used to seed a suggestion reply.
+    pub(in crate::app) fn thread_source_line(&self, thread_idx: usize) -> Option<String> {
+        let thread = self.forge_review_threads.get(thread_idx)?;
+        let line = thread.line?;
+        let side = thread.side.line_side();
+        let file = self
+            .diff_files
+            .iter()
+            .find(|file| file.display_path().to_string_lossy() == thread.path.as_str())?;
+        file.hunks
+            .iter()
+            .flat_map(|hunk| hunk.lines.iter())
+            .find(|diff_line| match side {
+                LineSide::Old => diff_line.old_lineno == Some(line),
+                LineSide::New => diff_line.new_lineno == Some(line),
+            })
+            .map(|diff_line| diff_line.source_content().to_string())
+    }
+
     fn enter_suggestion_comment(&mut self, range: LineRange, side: LineSide, content: String) {
-        let fence = suggestion_fence(&content);
-        let snippet_start = fence.len() + "suggestion\n".len();
+        let (buffer, snippet_start) = suggestion_buffer(&content);
         self.input_mode = InputMode::Comment;
         self.diff_state.scroll_x = 0;
-        self.comment_buffer = format!("{fence}suggestion\n{content}\n{fence}");
+        self.comment_buffer = buffer;
         self.comment_cursor = snippet_start;
         self.comment_preferred_column = None;
         self.comment_vim_editor = None;
@@ -299,8 +319,20 @@ impl App {
         self.comment_line = Some((range.end, side));
         self.comment_line_range = Some((range, side));
         self.editing_comment_id = None;
+        self.comment_reply_to = None;
         self.visual_selection = None;
     }
+}
+
+/// Suggestion fence around `content`, and the byte offset where the snippet
+/// starts (the text cursor position).
+pub(in crate::app) fn suggestion_buffer(content: &str) -> (String, usize) {
+    let fence = suggestion_fence(content);
+    let snippet_start = fence.len() + "suggestion\n".len();
+    (
+        format!("{fence}suggestion\n{content}\n{fence}"),
+        snippet_start,
+    )
 }
 
 /// Use a fence longer than every backtick run in the replacement. This keeps

@@ -10,7 +10,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::App;
 use crate::forge::traits::ForgeKind;
-use crate::model::LineRange;
+use crate::model::comment::CommentLifecycleState;
+use crate::model::{Comment, LineRange};
 use crate::theme::Theme;
 use crate::ui::styles;
 
@@ -412,6 +413,131 @@ pub fn format_remote_thread_lines(
     )]));
 
     result
+}
+
+/// How a reply draft is placed: inside the thread it answers, or alone in the
+/// review-comments section when that thread is not shown.
+pub enum ReplyDraftPlacement<'a> {
+    /// Rows between the thread's last comment and its footer. The thread's
+    /// footer closes the box, so there is no bottom border.
+    InThread { muted: bool },
+    /// A standalone box. `summary` says which thread it answers, for example
+    /// `reply to @alice on src/lib.rs:L42`.
+    Orphan { summary: &'a str },
+}
+
+/// Lifecycle suffix inside a draft badge: `draft`, `pending` or `submitted`.
+fn reply_lifecycle_label(comment: &Comment) -> &'static str {
+    match comment.lifecycle_state {
+        CommentLifecycleState::LocalDraft => "draft",
+        CommentLifecycleState::PushedDraft => "pending",
+        CommentLifecycleState::Submitted => "submitted",
+    }
+}
+
+/// Rows of a reply draft shown inside its thread: one header plus the body.
+/// `viewport_width` is the full diff width, as for `comment_display_lines`.
+pub(crate) fn reply_draft_display_lines(
+    theme: &Theme,
+    comment: &Comment,
+    viewport_width: usize,
+    render_markdown: bool,
+) -> usize {
+    1 + comment_body_display_lines(
+        theme,
+        &comment.content,
+        viewport_width.saturating_sub(10),
+        render_markdown,
+    )
+}
+
+/// Format a reply draft to a remote thread. The header reads
+/// `├── ↳ [TYPE @user (draft)] ───`; the border uses the local-draft style so
+/// the draft stands out from the muted remote comments around it. Row count
+/// must match `reply_draft_display_lines` (in thread) or `2 + body` (orphan).
+#[allow(clippy::too_many_arguments)]
+pub fn format_reply_draft_lines(
+    theme: &Theme,
+    comment_type: CommentTypePresentation,
+    comment: &Comment,
+    placement: ReplyDraftPlacement<'_>,
+    width: usize,
+    render_markdown: bool,
+    source_path: Option<&Path>,
+) -> Vec<Line<'static>> {
+    let type_style = styles::comment_type_style(theme, comment_type.color);
+    let border_style = styles::comment_border_style(theme, comment_type.color);
+    let lifecycle = reply_lifecycle_label(comment);
+    let badge_text = if comment_type.label.is_empty() {
+        format!("[@{} ({lifecycle})] ", comment.author)
+    } else {
+        format!(
+            "[{} @{} ({lifecycle})] ",
+            comment_type.label, comment.author
+        )
+    };
+    let (top_prefix, extra) = match &placement {
+        ReplyDraftPlacement::InThread { .. } => ("    ├── ↳ ".to_string(), String::new()),
+        ReplyDraftPlacement::Orphan { summary } => (
+            "    ╭── ".to_string(),
+            format!("↳ {summary} · thread not shown "),
+        ),
+    };
+    let body_style = match placement {
+        ReplyDraftPlacement::InThread { muted: true } => border_style.add_modifier(Modifier::DIM),
+        _ => border_style,
+    };
+
+    // Keep the header on one row: truncate the summary before the fill.
+    let fixed = top_prefix.width() + badge_text.width();
+    let extra = truncate_to_width(&extra, width.saturating_sub(fixed + 4));
+    let top_fill = width.saturating_sub(fixed + extra.width());
+
+    let mut result = vec![Line::from(vec![
+        Span::styled(top_prefix, body_style),
+        Span::styled(badge_text, type_style),
+        Span::styled(extra, styles::dim_style(theme)),
+        Span::styled("─".repeat(top_fill), body_style),
+    ])];
+
+    // "    │  " is the content prefix; two more columns stay clear, as in
+    // `format_comment_lines_with_path`.
+    let content_area = width.saturating_sub(BORDER_PREFIX_WIDTH + 2);
+    result.extend(markdown_body_lines(
+        theme,
+        &comment.content,
+        content_area,
+        border_style,
+        render_markdown,
+        source_path,
+    ));
+
+    if matches!(placement, ReplyDraftPlacement::Orphan { .. }) {
+        result.push(Line::from(vec![Span::styled(
+            "    ╰".to_string() + &"─".repeat(width.saturating_sub(5)),
+            border_style,
+        )]));
+    }
+    result
+}
+
+/// Cut `text` to at most `max` display columns, ending in `…` when cut.
+fn truncate_to_width(text: &str, max: usize) -> String {
+    if text.width() <= max {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w + 1 > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 /// Format a remote review summary (the body of a `PullRequestReview`) as a

@@ -133,17 +133,32 @@ Shown below the file tree when local comments or visible remote PR threads exist
 |-----|--------|
 | `r` | Toggle file reviewed |
 | `R` | Toggle hunk reviewed |
-| `c` | Add line comment (or file comment if not on a diff line) |
-| `s` | Add an editable `suggestion` block for the focused source line |
+| `c` | Add line comment (or file comment if not on a diff line); on a remote review thread, reply to the thread |
+| `s` | Add an editable `suggestion` block for the focused source line; on a remote review thread, reply with a suggestion for the thread's line |
 | `C` | Add file comment |
 | `<leader>c` | Add review comment |
 | `v` / `V` | Enter visual mode for range comments |
-| `dd` | Delete comment at cursor |
-| `i` | Edit comment at cursor (vim: text cursor at start) |
-| `A` | Edit comment at cursor with text cursor at end (vim mode only) |
+| `dd` | Delete comment or reply draft at cursor |
+| `i` | Edit comment or reply draft at cursor (vim: text cursor at start) |
+| `A` | Edit comment or reply draft at cursor with text cursor at end (vim mode only) |
 | `e` | Open focused file in `$EDITOR` |
 | `y` | Copy review to clipboard |
 | `Y` | Copy the comment at cursor to clipboard |
+
+### Replying to remote threads
+
+In a pull request review, `c` on any row of a remote review thread opens a reply
+editor inside that thread. `s` does the same with a `suggestion` block for the
+thread's line when that line is in the diff. The reply stays a local draft, shown
+after the last remote comment, until `:submit` posts it with the review. `i`,
+`dd` and `Y` work on the draft like on any other comment. Only GitHub supports
+replies today; other forges show a message instead.
+
+A thread with a draft stays visible when `:comments` would hide it (muted). When
+the thread is not on screen (not loaded, deleted, or its line is not in a displayed
+hunk), the draft shows as a standalone box in the review-comments section tagged
+`thread not shown`. `:summary` lists reply drafts after the line comments, and the
+comment navigator marks a thread that has a draft with `R*`.
 
 `e` opens the file at the cursor's line. Terminal editors (`vim`, `nvim`, `nano`, …)
 take over the screen and tuicr reloads the diff once they exit. Windowed editors

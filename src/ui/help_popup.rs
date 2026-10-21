@@ -522,14 +522,14 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 "  c         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Add line comment"),
+            Span::raw("Add line comment; on a remote thread, reply to it"),
         ]),
         Line::from(vec![
             Span::styled(
                 "  s         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Add editable suggestion for the source line"),
+            Span::raw("Add editable suggestion for the source line (on a thread: reply)"),
         ]),
         Line::from(vec![
             Span::styled(
@@ -550,14 +550,14 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 "  i         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Edit comment at cursor"),
+            Span::raw("Edit comment or reply draft at cursor"),
         ]),
         Line::from(vec![
             Span::styled(
                 "  dd        ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Delete comment at cursor"),
+            Span::raw("Delete comment or reply draft at cursor"),
         ]),
         Line::from(vec![
             Span::styled(

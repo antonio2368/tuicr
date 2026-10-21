@@ -353,11 +353,20 @@ pub enum AnnotatedLine {
         /// The root comment or reply whose rendered box row this is.
         comment_idx: usize,
     },
+    /// A row of a reply draft to a remote thread (`reply_idx` is the absolute
+    /// index into `session.reply_comments`). Drafts render inside their
+    /// thread, between the last remote comment and the thread footer, or as a
+    /// standalone box in the review-comments section when the thread is not
+    /// shown (see `App::orphan_reply_indices`).
+    ReplyDraft { reply_idx: usize },
     /// Binary or empty file indicator
     BinaryOrEmpty { file_idx: usize },
     /// Spacing between files
     Spacing,
 }
+
+/// Rows of each in-thread reply draft, keyed by thread id: `(reply_idx, rows)`.
+pub(crate) type ReplyRows = HashMap<String, Vec<(usize, usize)>>;
 
 /// Per-file index of remote threads keyed by `(line, side)` so the
 /// renderer / annotation builder can place threads inline at the right
@@ -479,6 +488,7 @@ pub fn annotation_file_idx(annotation: &AnnotatedLine) -> Option<usize> {
         | AnnotatedLine::HiddenLines { .. }
         | AnnotatedLine::ExpandedContext { .. }
         | AnnotatedLine::RemoteThreadLine { .. }
+        | AnnotatedLine::ReplyDraft { .. }
         | AnnotatedLine::Spacing => None,
     }
 }
@@ -1196,6 +1206,19 @@ pub struct App {
     pub comment_is_file_level: bool,
     pub comment_line: Option<(u32, LineSide)>,
     pub editing_comment_id: Option<String>,
+    /// Set while the editor writes (or edits) a reply draft to a remote
+    /// thread. The line/file/review flags are all cleared in that case, so no
+    /// other input box claims the editor.
+    pub comment_reply_to: Option<crate::model::comment::ReplyTarget>,
+    /// Reply drafts joined to the threads that show them: thread id ->
+    /// indices into `session.reply_comments`. Rebuilt by `rebuild_annotations`
+    /// and only holding threads that are rendered. Thread indices change on
+    /// every refetch, so everything joins by thread id.
+    pub reply_drafts_by_thread: HashMap<String, Vec<usize>>,
+    /// Indices into `session.reply_comments` of drafts whose thread is not
+    /// shown (not loaded, deleted, or its line is not in a displayed hunk).
+    /// They render as standalone boxes in the review-comments section.
+    pub orphan_reply_indices: Vec<usize>,
 
     pub visual_selection: Option<VisualSelection>,
     /// True once the active mouse drag has actually moved off the press cell.
@@ -1536,12 +1559,20 @@ pub enum CommentNavigatorKey {
     RemoteReview {
         summary_idx: usize,
     },
+    /// A reply draft whose thread is not shown.
+    Reply {
+        reply_idx: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommentNavigatorKind {
     Local(CommentType),
-    Remote { muted: bool },
+    /// A remote thread. `has_draft` marks a thread with a local reply draft.
+    Remote {
+        muted: bool,
+        has_draft: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1790,6 +1821,9 @@ pub enum SummaryCommentTarget {
         path: PathBuf,
         line: u32,
         side: LineSide,
+        comment_id: String,
+    },
+    Reply {
         comment_id: String,
     },
 }

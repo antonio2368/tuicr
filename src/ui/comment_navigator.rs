@@ -68,7 +68,7 @@ fn render_comment_row(app: &App, item: &CommentNavigatorItem) -> Line<'static> {
                 styles::comment_type_style(&app.theme, app.comment_type_color(comment_type)),
             )
         }
-        CommentNavigatorKind::Remote { muted } => {
+        CommentNavigatorKind::Remote { muted, has_draft } => {
             let style = if *muted {
                 styles::dim_style(&app.theme)
             } else {
@@ -76,7 +76,9 @@ fn render_comment_row(app: &App, item: &CommentNavigatorItem) -> Line<'static> {
                     .fg(app.theme.diff_hunk_header)
                     .add_modifier(Modifier::BOLD)
             };
-            ("R".to_string(), style)
+            // `R*` marks a thread that has a local reply draft.
+            let marker = if *has_draft { "R*" } else { "R" };
+            (marker.to_string(), style)
         }
     };
 

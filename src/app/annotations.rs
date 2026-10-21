@@ -111,6 +111,12 @@ impl App {
 
         self.line_annotations.clear();
 
+        // Join reply drafts to the threads that show them before anything
+        // asks whether a thread is visible: a thread with a draft is always
+        // shown (see `thread_render_decision`).
+        self.refresh_reply_draft_index();
+        let reply_rows = self.reply_draft_rows_by_thread();
+
         // Pre-index remote threads by (path, line, side) for quick lookup
         // during the file/hunk walk. Threads whose visibility is
         // suppressed don't appear in this map at all, so no annotations
@@ -162,28 +168,35 @@ impl App {
             }
         }
 
-        // Emit annotation entries for remote review-level threads (line: None).
-        {
-            use crate::forge::remote_comments::PrCommentsVisibility;
-            let visibility = self.session.remote_comments_visibility;
-            if !matches!(visibility, PrCommentsVisibility::Hide) {
-                for (thread_idx, thread) in self.forge_review_threads.iter().enumerate() {
-                    if thread.line.is_some() {
-                        continue;
-                    }
-                    let Some(_muted) = visibility.render_decision(thread) else {
-                        continue;
-                    };
-                    Self::push_remote_thread_annotations(
-                        &mut self.line_annotations,
-                        thread_idx,
-                        thread,
-                        &self.theme,
-                        self.diff_state.viewport_width.saturating_sub(1),
-                        self.render_markdown,
-                    );
-                }
+        // Reply drafts whose thread is not shown get a standalone box here.
+        for &reply_idx in &self.orphan_reply_indices {
+            let Some(comment) = self.session.reply_comments.get(reply_idx) else {
+                continue;
+            };
+            let rows = self.comment_display_lines(comment, self.diff_state.viewport_width);
+            for _ in 0..rows {
+                self.line_annotations
+                    .push(AnnotatedLine::ReplyDraft { reply_idx });
             }
+        }
+
+        // Emit annotation entries for remote review-level threads (line: None).
+        for (thread_idx, thread) in self.forge_review_threads.iter().enumerate() {
+            if thread.line.is_some() {
+                continue;
+            }
+            if self.thread_render_decision(thread).is_none() {
+                continue;
+            }
+            Self::push_remote_thread_annotations(
+                &mut self.line_annotations,
+                thread_idx,
+                thread,
+                reply_rows.get(&thread.id).map_or(&[][..], Vec::as_slice),
+                &self.theme,
+                self.diff_state.viewport_width.saturating_sub(1),
+                self.render_markdown,
+            );
         }
 
         if let Some(info) = &self.pr_info
@@ -367,6 +380,7 @@ impl App {
                                 path,
                                 &self.forge_review_threads,
                                 &remote_index,
+                                &reply_rows,
                                 self.diff_state.viewport_width,
                                 commit_set.as_ref(),
                                 &self.theme,
@@ -383,6 +397,7 @@ impl App {
                                 path,
                                 &self.forge_review_threads,
                                 &remote_index,
+                                &reply_rows,
                                 self.diff_state.viewport_width,
                                 commit_set.as_ref(),
                                 &self.theme,
@@ -506,6 +521,152 @@ impl App {
         }
     }
 
+    /// Whether a remote thread renders, and if so whether muted. A thread
+    /// that has a local reply draft is always shown, also when the
+    /// `:comments` filter hides it, so a filter never hides a draft; it then
+    /// uses the muted style.
+    pub(crate) fn thread_render_decision(
+        &self,
+        thread: &crate::forge::remote_comments::RemoteReviewThread,
+    ) -> Option<bool> {
+        self.session
+            .remote_comments_visibility
+            .render_decision(thread)
+            .or_else(|| {
+                self.reply_drafts_by_thread
+                    .contains_key(&thread.id)
+                    .then_some(true)
+            })
+    }
+
+    /// `(path, line, side)` of every diff line a remote thread can render
+    /// after, in the current view mode and under the file-tree filters. Mirrors
+    /// the call sites of `push_remote_threads`: side-by-side only anchors the
+    /// old side on deletions. Collapsed files and single-file view do not
+    /// matter here, because the thread (and its drafts) reappear with the file.
+    fn anchorable_thread_keys(&self) -> HashSet<(String, u32, LineSide)> {
+        let mut keys = HashSet::new();
+        for file in &self.diff_files {
+            if !self.file_passes_filter(file) {
+                continue;
+            }
+            let path = file.display_path().to_string_lossy().into_owned();
+            for hunk in &file.hunks {
+                for line in &hunk.lines {
+                    let old = line.old_lineno.map(|n| (n, LineSide::Old));
+                    let new = line.new_lineno.map(|n| (n, LineSide::New));
+                    let anchors = match (self.diff_view_mode, line.origin) {
+                        (DiffViewMode::Unified, _) => [old, new],
+                        (DiffViewMode::SideBySide, LineOrigin::Deletion) => [old, None],
+                        (DiffViewMode::SideBySide, _) => [None, new],
+                    };
+                    for (n, side) in anchors.into_iter().flatten() {
+                        keys.insert((path.clone(), n, side));
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    /// Join reply drafts to threads by thread id. Drafts whose thread is
+    /// shown go to `reply_drafts_by_thread`; the rest are orphans. A thread is
+    /// shown when it is loaded and either review-level or anchored on a line
+    /// of a displayed hunk.
+    fn refresh_reply_draft_index(&mut self) {
+        self.reply_drafts_by_thread.clear();
+        self.orphan_reply_indices.clear();
+        if self.session.reply_comments.is_empty() {
+            return;
+        }
+        let mut by_thread: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut orphans = Vec::new();
+        for (idx, comment) in self.session.reply_comments.iter().enumerate() {
+            match comment.reply_to.as_deref() {
+                Some(target) => by_thread
+                    .entry(target.thread_id.clone())
+                    .or_default()
+                    .push(idx),
+                None => orphans.push(idx),
+            }
+        }
+        let anchorable = self.anchorable_thread_keys();
+        by_thread.retain(|thread_id, indices| {
+            let shown = self
+                .forge_review_threads
+                .iter()
+                .find(|thread| &thread.id == thread_id)
+                .is_some_and(|thread| match thread.line {
+                    None => true,
+                    Some(line) => {
+                        anchorable.contains(&(thread.path.clone(), line, thread.side.line_side()))
+                    }
+                });
+            if !shown {
+                orphans.extend(indices.iter().copied());
+            }
+            shown
+        });
+        orphans.sort_unstable();
+        self.reply_drafts_by_thread = by_thread;
+        self.orphan_reply_indices = orphans;
+    }
+
+    /// `(reply_idx, rendered rows)` of each in-thread draft, per thread id,
+    /// at the current viewport width.
+    fn reply_draft_rows_by_thread(&self) -> ReplyRows {
+        self.reply_drafts_by_thread
+            .iter()
+            .map(|(thread_id, indices)| {
+                let rows = indices
+                    .iter()
+                    .filter_map(|&idx| {
+                        let comment = self.session.reply_comments.get(idx)?;
+                        Some((idx, self.reply_draft_display_lines(comment)))
+                    })
+                    .collect();
+                (thread_id.clone(), rows)
+            })
+            .collect()
+    }
+
+    /// Rows of a reply draft rendered inside its thread (header + body, the
+    /// thread's footer closes the box).
+    pub(crate) fn reply_draft_display_lines(&self, comment: &Comment) -> usize {
+        crate::ui::comment_panel::reply_draft_display_lines(
+            &self.theme,
+            comment,
+            self.diff_state.viewport_width,
+            self.render_markdown,
+        )
+    }
+
+    /// Rows that the in-thread reply drafts of one thread add to it.
+    pub(crate) fn thread_reply_draft_rows(&self, thread_id: &str) -> usize {
+        self.reply_drafts_by_thread
+            .get(thread_id)
+            .map_or(0, |indices| {
+                indices
+                    .iter()
+                    .filter_map(|&idx| self.session.reply_comments.get(idx))
+                    .map(|comment| self.reply_draft_display_lines(comment))
+                    .sum()
+            })
+    }
+
+    /// Total rows of a rendered thread: its comments plus in-thread drafts.
+    pub(crate) fn thread_display_lines(
+        &self,
+        thread: &crate::forge::remote_comments::RemoteReviewThread,
+    ) -> usize {
+        crate::ui::comment_panel::remote_thread_display_lines(
+            &self.theme,
+            thread,
+            self.diff_state.viewport_width.saturating_sub(1),
+            self.render_markdown,
+        ) + self.thread_reply_draft_rows(&thread.id)
+    }
+
     /// Per-file map of `(line, side)` -> indices into `forge_review_threads`.
     /// Sides use the `RemoteCommentSide` mapping: `Right` -> `LineSide::New`,
     /// `Left` -> `LineSide::Old`.
@@ -515,10 +676,9 @@ impl App {
             String,
             std::collections::HashMap<(u32, LineSide), Vec<usize>>,
         > = std::collections::HashMap::new();
-        let visibility = self.session.remote_comments_visibility;
 
         for (thread_idx, thread) in self.forge_review_threads.iter().enumerate() {
-            if visibility.render_decision(thread).is_none() {
+            if self.thread_render_decision(thread).is_none() {
                 continue;
             }
             let Some(line) = thread.line else { continue };
@@ -539,20 +699,32 @@ impl App {
 
     /// Push one annotation for every rendered row in a remote thread, retaining
     /// the comment that owns each header, body, separator, and footer row.
+    /// Reply-draft rows (`(reply_idx, rows)`) go after the last comment row
+    /// and before the footer, the same order the renderers use.
     fn push_remote_thread_annotations(
         annotations: &mut Vec<AnnotatedLine>,
         thread_idx: usize,
         thread: &crate::forge::remote_comments::RemoteReviewThread,
+        drafts: &[(usize, usize)],
         theme: &crate::theme::Theme,
         width: usize,
         render_markdown: bool,
     ) {
-        for comment_idx in crate::ui::comment_panel::remote_thread_display_comment_indices(
+        let indices = crate::ui::comment_panel::remote_thread_display_comment_indices(
             theme,
             thread,
             width,
             render_markdown,
-        ) {
+        );
+        let footer_row = indices.len().saturating_sub(1);
+        for (row, comment_idx) in indices.into_iter().enumerate() {
+            if row == footer_row {
+                for &(reply_idx, rows) in drafts {
+                    for _ in 0..rows {
+                        annotations.push(AnnotatedLine::ReplyDraft { reply_idx });
+                    }
+                }
+            }
             annotations.push(AnnotatedLine::RemoteThreadLine {
                 thread_idx,
                 comment_idx,
@@ -565,6 +737,7 @@ impl App {
         annotations: &mut Vec<AnnotatedLine>,
         threads: &[crate::forge::remote_comments::RemoteReviewThread],
         index: &RemoteThreadIndex,
+        reply_rows: &ReplyRows,
         path: &std::path::Path,
         line: u32,
         side: LineSide,
@@ -584,6 +757,7 @@ impl App {
                     annotations,
                     *thread_idx,
                     thread,
+                    reply_rows.get(&thread.id).map_or(&[][..], Vec::as_slice),
                     theme,
                     viewport_width.saturating_sub(1),
                     render_markdown,
@@ -603,6 +777,7 @@ impl App {
         path: &std::path::Path,
         remote_threads: &[crate::forge::remote_comments::RemoteReviewThread],
         remote_index: &RemoteThreadIndex,
+        reply_rows: &ReplyRows,
         viewport_width: usize,
         commit_set: Option<&std::collections::HashSet<String>>,
         theme: &crate::theme::Theme,
@@ -634,6 +809,7 @@ impl App {
                     annotations,
                     remote_threads,
                     remote_index,
+                    reply_rows,
                     path,
                     old_ln,
                     LineSide::Old,
@@ -660,6 +836,7 @@ impl App {
                     annotations,
                     remote_threads,
                     remote_index,
+                    reply_rows,
                     path,
                     new_ln,
                     LineSide::New,
@@ -682,6 +859,7 @@ impl App {
         path: &std::path::Path,
         remote_threads: &[crate::forge::remote_comments::RemoteReviewThread],
         remote_index: &RemoteThreadIndex,
+        reply_rows: &ReplyRows,
         viewport_width: usize,
         commit_set: Option<&std::collections::HashSet<String>>,
         theme: &crate::theme::Theme,
@@ -718,6 +896,7 @@ impl App {
                             annotations,
                             remote_threads,
                             remote_index,
+                            reply_rows,
                             path,
                             new_ln,
                             LineSide::New,
@@ -789,6 +968,7 @@ impl App {
                                 annotations,
                                 remote_threads,
                                 remote_index,
+                                reply_rows,
                                 path,
                                 old_ln,
                                 LineSide::Old,
@@ -813,6 +993,7 @@ impl App {
                                 annotations,
                                 remote_threads,
                                 remote_index,
+                                reply_rows,
                                 path,
                                 new_ln,
                                 LineSide::New,
@@ -851,6 +1032,7 @@ impl App {
                             annotations,
                             remote_threads,
                             remote_index,
+                            reply_rows,
                             path,
                             new_ln,
                             LineSide::New,

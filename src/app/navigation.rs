@@ -1028,27 +1028,23 @@ impl App {
         for comment in &self.session.review_comments {
             height += self.comment_display_lines(comment, self.diff_state.viewport_width);
         }
-        // Review-level remote threads (line: None) — must mirror the filter
-        // in `rebuild_annotations` or scroll offsets fall out of sync.
-        {
-            use crate::forge::remote_comments::PrCommentsVisibility;
-            let visibility = self.session.remote_comments_visibility;
-            if !matches!(visibility, PrCommentsVisibility::Hide) {
-                for thread in &self.forge_review_threads {
-                    if thread.line.is_some() {
-                        continue;
-                    }
-                    if visibility.render_decision(thread).is_none() {
-                        continue;
-                    }
-                    height += crate::ui::comment_panel::remote_thread_display_lines(
-                        &self.theme,
-                        thread,
-                        self.diff_state.viewport_width.saturating_sub(1),
-                        self.render_markdown,
-                    );
-                }
+        // Reply drafts whose thread is not shown: one standalone box each.
+        for &reply_idx in &self.orphan_reply_indices {
+            if let Some(comment) = self.session.reply_comments.get(reply_idx) {
+                height += self.comment_display_lines(comment, self.diff_state.viewport_width);
             }
+        }
+        // Review-level remote threads (line: None) — must mirror the filter
+        // in `rebuild_annotations` or scroll offsets fall out of sync. A
+        // thread with a reply draft counts its draft rows too.
+        for thread in &self.forge_review_threads {
+            if thread.line.is_some() {
+                continue;
+            }
+            if self.thread_render_decision(thread).is_none() {
+                continue;
+            }
+            height += self.thread_display_lines(thread);
         }
         if self.input_mode == InputMode::Comment
             && self.comment_is_review_level
@@ -1102,12 +1098,11 @@ impl App {
             use crate::forge::remote_comments::RemoteCommentSide;
             let mut map: HashMap<(u32, LineSide), usize> = HashMap::new();
             let path_str = path.to_string_lossy();
-            let visibility = self.session.remote_comments_visibility;
             for thread in &self.forge_review_threads {
                 if thread.path != *path_str {
                     continue;
                 }
-                if visibility.render_decision(thread).is_none() {
+                if self.thread_render_decision(thread).is_none() {
                     continue;
                 }
                 let Some(line) = thread.line else { continue };
@@ -1115,13 +1110,7 @@ impl App {
                     RemoteCommentSide::Right => LineSide::New,
                     RemoteCommentSide::Left => LineSide::Old,
                 };
-                *map.entry((line, side)).or_default() +=
-                    crate::ui::comment_panel::remote_thread_display_lines(
-                        &self.theme,
-                        thread,
-                        self.diff_state.viewport_width.saturating_sub(1),
-                        self.render_markdown,
-                    );
+                *map.entry((line, side)).or_default() += self.thread_display_lines(thread);
             }
             map
         };

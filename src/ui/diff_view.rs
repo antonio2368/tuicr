@@ -6,7 +6,7 @@ use ratatui::{
 };
 
 use crate::app::{
-    AnnotatedLine, App, DiffViewMode, ExpandDirection, GAP_EXPAND_BATCH, VisualSelection,
+    AnnotatedLine, App, DiffViewMode, ExpandDirection, GAP_EXPAND_BATCH, InputMode, VisualSelection,
 };
 use crate::model::{Comment, DiffFile, DiffHunk, DiffLine, LineOrigin, LineSide};
 use crate::theme::Theme;
@@ -806,6 +806,249 @@ pub(super) fn comment_box_visible(top: usize, rows: usize, visible: (usize, usiz
 pub(super) fn skip_comment_box(lines: &mut Vec<Line<'_>>, line_idx: &mut usize, rows: usize) {
     lines.extend(std::iter::repeat_with(Line::default).take(rows));
     *line_idx += rows;
+}
+
+/// Where the reply input box landed, for the caller's cursor and scroll
+/// bookkeeping. Rows are absolute indices into the rendered line list.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ReplyInputPlacement {
+    pub cursor_line: usize,
+    /// Column of the text cursor, already shifted by the indicator column.
+    pub cursor_column: u16,
+    pub box_start: usize,
+    pub box_len: usize,
+    /// Annotation rows that the box replaces (0 for a new reply).
+    pub replaced: usize,
+}
+
+/// `reply to @alice on src/lib.rs:L42`, naming the thread an orphan draft
+/// answers from the snapshot stored on the draft.
+fn orphan_reply_summary(target: Option<&crate::model::comment::ReplyTarget>) -> String {
+    let Some(target) = target else {
+        return "reply".to_string();
+    };
+    let author = target
+        .root_author
+        .as_deref()
+        .map_or(String::new(), |author| format!(" to @{author}"));
+    match (&target.path, target.line) {
+        (Some(path), Some(line)) => format!("reply{author} on {path}:L{line}"),
+        (Some(path), None) => format!("reply{author} on {path}"),
+        _ => format!("reply{author} (review)"),
+    }
+}
+
+/// Format one reply draft for where it renders: inside its thread, or as a
+/// standalone box when its thread is not shown. `width` is the comment width
+/// (viewport - 1). Row counts match `App::reply_draft_display_lines` (in a
+/// thread) and `App::comment_display_lines` (orphan).
+pub(crate) fn format_reply_draft(app: &App, reply_idx: usize, width: usize) -> Vec<Line<'static>> {
+    let Some(comment) = app.session.reply_comments.get(reply_idx) else {
+        return Vec::new();
+    };
+    let target = comment.reply_to.as_deref();
+    let source_path = target
+        .and_then(|target| target.path.as_deref())
+        .map(std::path::Path::new);
+    let presentation = comment_type_presentation(app, &comment.comment_type);
+    let placement_summary;
+    let placement = if app.orphan_reply_indices.contains(&reply_idx) {
+        placement_summary = orphan_reply_summary(target);
+        comment_panel::ReplyDraftPlacement::Orphan {
+            summary: &placement_summary,
+        }
+    } else {
+        let muted = target
+            .and_then(|target| {
+                app.forge_review_threads
+                    .iter()
+                    .find(|thread| thread.id == target.thread_id)
+            })
+            .and_then(|thread| app.thread_render_decision(thread))
+            .unwrap_or(false);
+        comment_panel::ReplyDraftPlacement::InThread { muted }
+    };
+    comment_panel::format_reply_draft_lines(
+        &app.theme,
+        presentation,
+        comment,
+        placement,
+        width,
+        app.render_markdown,
+        source_path,
+    )
+}
+
+/// Push `line` with the cursor-indicator column in front, as every rendered
+/// diff row has.
+fn push_indicated<'a>(
+    theme: &Theme,
+    lines: &mut Vec<Line<'a>>,
+    line_idx: &mut usize,
+    current_line_idx: usize,
+    mut line: Line<'static>,
+) {
+    line.spans.insert(
+        0,
+        Span::styled(
+            cursor_indicator(*line_idx, current_line_idx),
+            styles::current_line_indicator_style(theme),
+        ),
+    );
+    lines.push(line);
+    *line_idx += 1;
+}
+
+/// Render the reply editor as an inline box and push it. Returns where it
+/// landed. `replaced` is how many annotation rows the box stands in for.
+fn push_reply_input<'a>(
+    app: &App,
+    source_path: Option<&std::path::Path>,
+    is_editing: bool,
+    replaced: usize,
+    lines: &mut Vec<Line<'a>>,
+    line_idx: &mut usize,
+    current_line_idx: usize,
+) -> ReplyInputPlacement {
+    let (input_lines, cursor_info) = comment_panel::format_comment_input_lines_with_path(
+        &app.theme,
+        comment_type_presentation(app, &app.comment_type),
+        &app.comment_buffer,
+        app.comment_cursor,
+        None,
+        is_editing,
+        app.diff_state.viewport_width.saturating_sub(1),
+        app.comment_vim_mode_label()
+            .as_ref()
+            .map(|(t, w)| (t.as_str(), *w)),
+        app.supports_keyboard_enhancement,
+        source_path,
+    );
+    let placement = ReplyInputPlacement {
+        cursor_line: *line_idx + cursor_info.line_offset,
+        cursor_column: 1 + cursor_info.column,
+        box_start: *line_idx,
+        box_len: input_lines.len(),
+        replaced,
+    };
+    for input_line in input_lines {
+        push_indicated(&app.theme, lines, line_idx, current_line_idx, input_line);
+    }
+    placement
+}
+
+/// Push a remote thread as one fused box. Local reply drafts to the thread,
+/// and the reply editor when it targets this thread, go between the last
+/// remote comment and the footer, so the draft reads as part of the
+/// discussion. Returns the editor placement when the editor is in this thread.
+pub(super) fn append_remote_thread<'a>(
+    app: &App,
+    thread: &crate::forge::remote_comments::RemoteReviewThread,
+    muted: bool,
+    lines: &mut Vec<Line<'a>>,
+    line_idx: &mut usize,
+    current_line_idx: usize,
+) -> Option<ReplyInputPlacement> {
+    let width = app.diff_state.viewport_width.saturating_sub(1);
+    let mut thread_lines = comment_panel::format_remote_thread_lines(
+        &app.theme,
+        thread,
+        muted,
+        app.forge_kind(),
+        width,
+        app.render_markdown,
+    );
+    let footer = thread_lines.pop();
+    for line in thread_lines {
+        push_indicated(&app.theme, lines, line_idx, current_line_idx, line);
+    }
+
+    let reply_target = (app.input_mode == InputMode::Comment)
+        .then_some(app.comment_reply_to.as_ref())
+        .flatten()
+        .filter(|target| target.thread_id == thread.id);
+    let source_path = (!thread.path.is_empty()).then(|| std::path::Path::new(&thread.path));
+    let mut placement = None;
+    if let Some(indices) = app.reply_drafts_by_thread.get(&thread.id) {
+        for &reply_idx in indices {
+            let Some(comment) = app.session.reply_comments.get(reply_idx) else {
+                continue;
+            };
+            if reply_target.is_some() && app.editing_comment_id.as_deref() == Some(&comment.id) {
+                placement = Some(push_reply_input(
+                    app,
+                    source_path,
+                    true,
+                    app.reply_draft_display_lines(comment),
+                    lines,
+                    line_idx,
+                    current_line_idx,
+                ));
+            } else {
+                for line in format_reply_draft(app, reply_idx, width) {
+                    push_indicated(&app.theme, lines, line_idx, current_line_idx, line);
+                }
+            }
+        }
+    }
+    if reply_target.is_some() && app.editing_comment_id.is_none() {
+        placement = Some(push_reply_input(
+            app,
+            source_path,
+            false,
+            0,
+            lines,
+            line_idx,
+            current_line_idx,
+        ));
+    }
+
+    if let Some(footer) = footer {
+        push_indicated(&app.theme, lines, line_idx, current_line_idx, footer);
+    }
+    placement
+}
+
+/// Push the standalone boxes of reply drafts whose thread is not shown (the
+/// review-comments section). Returns the editor placement when one of them is
+/// being edited.
+pub(super) fn append_orphan_replies<'a>(
+    app: &App,
+    lines: &mut Vec<Line<'a>>,
+    line_idx: &mut usize,
+    current_line_idx: usize,
+) -> Option<ReplyInputPlacement> {
+    let width = app.diff_state.viewport_width.saturating_sub(1);
+    let mut placement = None;
+    for &reply_idx in &app.orphan_reply_indices {
+        let Some(comment) = app.session.reply_comments.get(reply_idx) else {
+            continue;
+        };
+        let is_editing = app.input_mode == InputMode::Comment
+            && app.comment_reply_to.is_some()
+            && app.editing_comment_id.as_deref() == Some(&comment.id);
+        if is_editing {
+            let source_path = comment
+                .reply_to
+                .as_deref()
+                .and_then(|target| target.path.as_deref())
+                .map(std::path::Path::new);
+            placement = Some(push_reply_input(
+                app,
+                source_path,
+                true,
+                app.comment_display_lines(comment, app.diff_state.viewport_width),
+                lines,
+                line_idx,
+                current_line_idx,
+            ));
+        } else {
+            for line in format_reply_draft(app, reply_idx, width) {
+                push_indicated(&app.theme, lines, line_idx, current_line_idx, line);
+            }
+        }
+    }
+    placement
 }
 
 /// Per-call-site helper: record a bar anchor if the comment has a line

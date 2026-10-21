@@ -10,7 +10,6 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{
     App, DiffSource, ExpandDirection, FocusedPanel, GAP_EXPAND_BATCH, GapId, InputMode,
 };
-use crate::forge::remote_comments::PrCommentsVisibility;
 use crate::model::{FileStatus, LineOrigin, LineRange, LineSide};
 use crate::theme::Theme;
 use crate::ui::comment_panel;
@@ -194,38 +193,42 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
         }
     }
 
+    // Reply drafts whose thread is not shown render as standalone boxes.
+    let mut reply_placement = crate::ui::diff_view::append_orphan_replies(
+        app,
+        &mut lines,
+        &mut line_idx,
+        current_line_idx,
+    );
+
     // Render remote review-level threads (general MR notes, line: None).
-    {
-        use crate::forge::remote_comments::{PrCommentsVisibility, RemoteCommentSide};
-        let _ = RemoteCommentSide::Right; // ensure import is used
-        let visibility = app.session.remote_comments_visibility;
-        if !matches!(visibility, PrCommentsVisibility::Hide) {
-            for thread in &app.forge_review_threads {
-                if thread.line.is_some() {
-                    continue; // inline threads are rendered in-diff
-                }
-                let Some(muted) = visibility.render_decision(thread) else {
-                    continue;
-                };
-                let thread_lines = comment_panel::format_remote_thread_lines(
-                    &app.theme,
-                    thread,
-                    muted,
-                    app.forge_kind(),
-                    comment_width,
-                    app.render_markdown,
-                );
-                for mut comment_line in thread_lines {
-                    let indicator = cursor_indicator(line_idx, current_line_idx);
-                    comment_line.spans.insert(
-                        0,
-                        Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                    );
-                    lines.push(comment_line);
-                    line_idx += 1;
-                }
-            }
+    for thread in &app.forge_review_threads {
+        if thread.line.is_some() {
+            continue; // inline threads are rendered in-diff
         }
+        let Some(muted) = app.thread_render_decision(thread) else {
+            continue;
+        };
+        if let Some(placement) = crate::ui::diff_view::append_remote_thread(
+            app,
+            thread,
+            muted,
+            &mut lines,
+            &mut line_idx,
+            current_line_idx,
+        ) {
+            reply_placement = Some(placement);
+        }
+    }
+    if let Some(placement) = reply_placement {
+        comment_cursor_logical_line = Some(placement.cursor_line);
+        comment_cursor_column = placement.cursor_column;
+        comment_input_box_range = Some((
+            placement.box_start,
+            placement.box_start + placement.box_len.saturating_sub(1),
+        ));
+        app.comment_input_annotation_offset =
+            Some((placement.box_start, placement.box_len, placement.replaced));
     }
 
     if is_review_comment_mode && app.editing_comment_id.is_none() {
@@ -833,7 +836,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                         }
 
                         // Render remote review threads anchored at this old-side line.
-                        render_remote_threads_for_anchor(
+                        if let Some(placement) = render_remote_threads_for_anchor(
                             &mut lines,
                             &mut line_idx,
                             current_line_idx,
@@ -842,7 +845,16 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                             old_ln,
                             LineSide::Old,
                             &mut comment_bars,
-                        );
+                        ) {
+                            comment_cursor_logical_line = Some(placement.cursor_line);
+                            comment_cursor_column = placement.cursor_column;
+                            comment_input_box_range = Some((
+                                placement.box_start,
+                                placement.box_start + placement.box_len.saturating_sub(1),
+                            ));
+                            app.comment_input_annotation_offset =
+                                Some((placement.box_start, placement.box_len, placement.replaced));
+                        }
 
                         // Render inline input for new line comment (old side)
                         if is_line_comment_mode && app.editing_comment_id.is_none() {
@@ -1021,7 +1033,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                         }
 
                         // Render remote review threads anchored at this new-side line.
-                        render_remote_threads_for_anchor(
+                        if let Some(placement) = render_remote_threads_for_anchor(
                             &mut lines,
                             &mut line_idx,
                             current_line_idx,
@@ -1030,7 +1042,16 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                             new_ln,
                             LineSide::New,
                             &mut comment_bars,
-                        );
+                        ) {
+                            comment_cursor_logical_line = Some(placement.cursor_line);
+                            comment_cursor_column = placement.cursor_column;
+                            comment_input_box_range = Some((
+                                placement.box_start,
+                                placement.box_start + placement.box_len.saturating_sub(1),
+                            ));
+                            app.comment_input_annotation_offset =
+                                Some((placement.box_start, placement.box_len, placement.replaced));
+                        }
 
                         // Render inline input for new line comment (new side)
                         if is_line_comment_mode && app.editing_comment_id.is_none() {
@@ -1370,9 +1391,10 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
 }
 
 /// Render remote review threads anchored at `(path, line, side)` into the
-/// growing line buffer. No-op when `:comments hide` is active or when no
-/// threads anchor here. Resolved/outdated threads use muted styling per
-/// the spec; visible-but-resolved threads only render under `:comments all`.
+/// growing line buffer. No-op when no threads anchor here. Resolved/outdated
+/// threads use muted styling per the spec; visible-but-resolved threads only
+/// render under `:comments all`, or when they have a local reply draft.
+/// Returns the reply editor placement when the editor sits in one of them.
 #[allow(clippy::too_many_arguments)]
 fn render_remote_threads_for_anchor(
     lines: &mut Vec<ratatui::text::Line<'static>>,
@@ -1383,17 +1405,14 @@ fn render_remote_threads_for_anchor(
     line: u32,
     side: LineSide,
     comment_bars: &mut Vec<crate::ui::diff_view::CommentBarAnchor>,
-) {
-    let visibility = app.session.remote_comments_visibility;
-    if matches!(visibility, PrCommentsVisibility::Hide) {
-        return;
-    }
+) -> Option<crate::ui::diff_view::ReplyInputPlacement> {
     if app.forge_review_threads.is_empty() {
-        return;
+        return None;
     }
+    let mut placement = None;
     let target_path = file_path.to_string_lossy();
     for thread in &app.forge_review_threads {
-        let Some(muted) = visibility.render_decision(thread) else {
+        let Some(muted) = app.thread_render_decision(thread) else {
             continue;
         };
         if thread.path != *target_path {
@@ -1421,26 +1440,16 @@ fn render_remote_threads_for_anchor(
 
         // Render the entire thread as one fused box so it reads as a
         // single discussion unit.
-        let thread_lines = comment_panel::format_remote_thread_lines(
-            &app.theme,
+        let box_top_row = *line_idx;
+        if let Some(p) = crate::ui::diff_view::append_remote_thread(
+            app,
             thread,
             muted,
-            app.forge_kind(),
-            app.diff_state.viewport_width.saturating_sub(1),
-            app.render_markdown,
-        );
-        let box_top_row = *line_idx;
-        for mut comment_line in thread_lines {
-            let indicator = cursor_indicator(*line_idx, current_line_idx);
-            comment_line.spans.insert(
-                0,
-                ratatui::text::Span::styled(
-                    indicator,
-                    styles::current_line_indicator_style(&app.theme),
-                ),
-            );
-            lines.push(comment_line);
-            *line_idx += 1;
+            lines,
+            line_idx,
+            current_line_idx,
+        ) {
+            placement = Some(p);
         }
         push_comment_bar(
             comment_bars,
@@ -1448,6 +1457,7 @@ fn render_remote_threads_for_anchor(
             Some(crate::model::LineRange::single(thread_line)),
         );
     }
+    placement
 }
 
 /// Render a single expanded context line (shared by unified + side-by-side via unified path)

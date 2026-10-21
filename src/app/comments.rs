@@ -14,6 +14,9 @@ enum SummaryAnnotationTarget {
         side: LineSide,
         comment_idx: usize,
     },
+    Reply {
+        reply_idx: usize,
+    },
 }
 
 impl App {
@@ -23,20 +26,16 @@ impl App {
     /// section renders, so the header gate stays in sync between the renderer
     /// and the annotation model.
     pub fn has_review_section_content(&self) -> bool {
-        if !self.forge_review_summaries.is_empty() || !self.session.review_comments.is_empty() {
+        if !self.forge_review_summaries.is_empty()
+            || !self.session.review_comments.is_empty()
+            || !self.orphan_reply_indices.is_empty()
+        {
             return true;
-        }
-        let visibility = self.session.remote_comments_visibility;
-        if matches!(
-            visibility,
-            crate::forge::remote_comments::PrCommentsVisibility::Hide
-        ) {
-            return false;
         }
         self.forge_review_threads
             .iter()
             .filter(|thread| thread.line.is_none())
-            .any(|thread| visibility.render_decision(thread).is_some())
+            .any(|thread| self.thread_render_decision(thread).is_some())
     }
 
     /// Whether the `═══ Review Comments ═══` section header should render.
@@ -56,7 +55,7 @@ impl App {
         (idx < total).then_some(idx)
     }
 
-    fn comment_navigator_key(annotation: &AnnotatedLine) -> Option<CommentNavigatorKey> {
+    fn comment_navigator_key(&self, annotation: &AnnotatedLine) -> Option<CommentNavigatorKey> {
         match annotation {
             AnnotatedLine::ReviewComment { comment_idx } => Some(CommentNavigatorKey::Review {
                 comment_idx: *comment_idx,
@@ -88,6 +87,29 @@ impl App {
                 Some(CommentNavigatorKey::RemoteReview {
                     summary_idx: *summary_idx,
                 })
+            }
+            // A draft inside a shown thread belongs to the thread's item, so
+            // the thread stays one entry. An orphan draft is its own item.
+            AnnotatedLine::ReplyDraft { reply_idx } => {
+                let thread_id = self
+                    .session
+                    .reply_comments
+                    .get(*reply_idx)?
+                    .reply_to
+                    .as_deref()
+                    .map(|target| target.thread_id.as_str())?;
+                if self.reply_drafts_by_thread.contains_key(thread_id)
+                    && let Some(thread_idx) = self
+                        .forge_review_threads
+                        .iter()
+                        .position(|thread| thread.id == thread_id)
+                {
+                    Some(CommentNavigatorKey::Remote { thread_idx })
+                } else {
+                    Some(CommentNavigatorKey::Reply {
+                        reply_idx: *reply_idx,
+                    })
+                }
             }
             _ => None,
         }
@@ -158,10 +180,8 @@ impl App {
             }
             CommentNavigatorKey::Remote { thread_idx } => {
                 let thread = self.forge_review_threads.get(thread_idx)?;
-                let muted = self
-                    .session
-                    .remote_comments_visibility
-                    .render_decision(thread)?;
+                let muted = self.thread_render_decision(thread)?;
+                let has_draft = self.reply_drafts_by_thread.contains_key(&thread.id);
                 let side = match thread.side {
                     crate::forge::remote_comments::RemoteCommentSide::Right => LineSide::New,
                     crate::forge::remote_comments::RemoteCommentSide::Left => LineSide::Old,
@@ -169,7 +189,7 @@ impl App {
                 let author = thread.root().and_then(|c| c.author.clone());
                 Some(CommentNavigatorItem {
                     key: CommentNavigatorKey::Remote { thread_idx },
-                    kind: CommentNavigatorKind::Remote { muted },
+                    kind: CommentNavigatorKind::Remote { muted, has_draft },
                     target_annotation,
                     path: Some(thread.path.clone()),
                     line: thread.line,
@@ -181,12 +201,30 @@ impl App {
                 let summary = self.forge_review_summaries.get(summary_idx)?;
                 Some(CommentNavigatorItem {
                     key: CommentNavigatorKey::RemoteReview { summary_idx },
-                    kind: CommentNavigatorKind::Remote { muted: false },
+                    kind: CommentNavigatorKind::Remote {
+                        muted: false,
+                        has_draft: false,
+                    },
                     target_annotation,
                     path: None,
                     line: None,
                     side: None,
                     author: summary.author.clone(),
+                })
+            }
+            CommentNavigatorKey::Reply { reply_idx } => {
+                let comment = self.session.reply_comments.get(reply_idx)?;
+                let target = comment.reply_to.as_deref();
+                Some(CommentNavigatorItem {
+                    key: CommentNavigatorKey::Reply { reply_idx },
+                    kind: CommentNavigatorKind::Local(comment.comment_type.clone()),
+                    target_annotation,
+                    path: target
+                        .and_then(|t| t.path.clone())
+                        .filter(|p| !p.is_empty()),
+                    line: target.and_then(|t| t.line),
+                    side: target.and_then(|t| t.side),
+                    author: Some(comment.author.clone()),
                 })
             }
         }
@@ -197,7 +235,7 @@ impl App {
         let mut last_key: Option<CommentNavigatorKey> = None;
 
         for (idx, annotation) in self.line_annotations.iter().enumerate() {
-            let Some(key) = Self::comment_navigator_key(annotation) else {
+            let Some(key) = self.comment_navigator_key(annotation) else {
                 last_key = None;
                 continue;
             };
@@ -227,7 +265,7 @@ impl App {
 
         if self.focused_panel == FocusedPanel::Diff
             && let Some(annotation) = self.line_annotations.get(self.diff_state.cursor_line)
-            && let Some(key) = Self::comment_navigator_key(annotation)
+            && let Some(key) = self.comment_navigator_key(annotation)
             && let Some(idx) = items.iter().position(|item| item.key == key)
         {
             self.comment_navigator_state.select(idx);
@@ -391,6 +429,38 @@ impl App {
                     comment_idx,
                 }
             }
+            SummaryCommentTarget::Reply { comment_id } => {
+                let Some(reply_idx) = self
+                    .session
+                    .reply_comments
+                    .iter()
+                    .position(|comment| comment.id == comment_id)
+                else {
+                    self.set_warning("That summary comment no longer exists");
+                    return false;
+                };
+                // Reveal the file and hunk the thread is anchored on, when
+                // it is in the diff; an orphan draft needs no reveal.
+                if let Some((path, line, side)) = self.reply_thread_anchor(reply_idx)
+                    && let Some(file_idx) = self
+                        .diff_files
+                        .iter()
+                        .position(|file| file.display_path() == &path)
+                {
+                    target_hunk = self.diff_files[file_idx]
+                        .hunks
+                        .iter()
+                        .position(|hunk| {
+                            hunk.lines.iter().any(|diff_line| match side {
+                                LineSide::Old => diff_line.old_lineno == Some(line),
+                                LineSide::New => diff_line.new_lineno == Some(line),
+                            })
+                        })
+                        .map(|hunk_idx| (file_idx, hunk_idx));
+                    target_file = Some((file_idx, path));
+                }
+                SummaryAnnotationTarget::Reply { reply_idx }
+            }
         };
 
         let previous_file_idx = self.diff_state.current_file_idx;
@@ -453,6 +523,12 @@ impl App {
                             && side == candidate_side
                             && comment_idx == candidate_comment
                     }
+                    (
+                        SummaryAnnotationTarget::Reply { reply_idx },
+                        AnnotatedLine::ReplyDraft {
+                            reply_idx: candidate,
+                        },
+                    ) => reply_idx == candidate,
                     _ => false,
                 });
 
@@ -508,7 +584,7 @@ impl App {
         let current_key = self
             .line_annotations
             .get(cursor)
-            .and_then(Self::comment_navigator_key);
+            .and_then(|annotation| self.comment_navigator_key(annotation));
         let target_idx = items
             .iter()
             .rposition(|item| {
@@ -574,10 +650,142 @@ impl App {
         )
     }
 
+    /// True when the cursor is on a row of a reply draft.
+    pub fn cursor_on_reply_draft(&self) -> bool {
+        matches!(
+            self.line_annotations.get(self.diff_state.cursor_line),
+            Some(AnnotatedLine::ReplyDraft { .. })
+        )
+    }
+
+    /// Index into `forge_review_threads` of the thread under the cursor: a
+    /// thread row, or a reply draft rendered inside a thread. `None` on an
+    /// orphan draft, which has no thread on screen.
+    pub fn thread_idx_at_cursor(&self) -> Option<usize> {
+        match self.line_annotations.get(self.diff_state.cursor_line)? {
+            AnnotatedLine::RemoteThreadLine { thread_idx, .. } => Some(*thread_idx),
+            AnnotatedLine::ReplyDraft { reply_idx } => {
+                let thread_id = &self
+                    .session
+                    .reply_comments
+                    .get(*reply_idx)?
+                    .reply_to
+                    .as_deref()?
+                    .thread_id;
+                self.reply_drafts_by_thread
+                    .contains_key(thread_id)
+                    .then(|| {
+                        self.forge_review_threads
+                            .iter()
+                            .position(|thread| &thread.id == thread_id)
+                    })?
+            }
+            _ => None,
+        }
+    }
+
+    /// Open the editor on a new reply to the thread under the cursor. With
+    /// `suggestion`, the buffer starts as a suggestion fence for the thread's
+    /// line. Returns false when the cursor is not on a thread, so the caller
+    /// can fall back to its normal behavior. Forges that cannot reply only
+    /// get a message.
+    pub fn reply_to_thread_at_cursor(&mut self, suggestion: bool) -> bool {
+        let Some(thread_idx) = self.thread_idx_at_cursor() else {
+            return false;
+        };
+        if !self
+            .forge_backend
+            .as_ref()
+            .is_some_and(|backend| backend.supports_thread_replies())
+        {
+            let forge = self.forge_display_name();
+            self.set_message(format!("{forge}: replies to threads are not supported yet"));
+            return true;
+        }
+        let Some(thread) = self.forge_review_threads.get(thread_idx) else {
+            return false;
+        };
+        let root = thread.root();
+        let target = crate::model::comment::ReplyTarget {
+            thread_id: thread.id.clone(),
+            root_comment_id: root.map(|comment| comment.id.clone()),
+            // A review-level thread (GitLab general note, ...) has no path.
+            path: (!thread.path.is_empty()).then(|| thread.path.clone()),
+            line: thread.line,
+            side: Some(thread.side.line_side()),
+            root_author: root.and_then(|comment| comment.author.clone()),
+        };
+        let resolved = thread.is_resolved;
+        let (buffer, cursor) = if suggestion {
+            let Some(content) = self.thread_source_line(thread_idx) else {
+                self.set_message("The thread's line is not in the diff; cannot suggest a change");
+                return true;
+            };
+            super::visual::suggestion_buffer(&content)
+        } else {
+            (String::new(), 0)
+        };
+
+        self.input_mode = InputMode::Comment;
+        self.diff_state.scroll_x = 0;
+        self.comment_buffer = buffer;
+        self.comment_cursor = cursor;
+        self.comment_preferred_column = None;
+        self.comment_vim_editor = None;
+        self.comment_vim_command = None;
+        self.comment_vim_pending = CommentVimPending::None;
+        self.comment_type = self.default_comment_type();
+        // No other input box may claim the editor: a reply renders only in
+        // its thread.
+        self.comment_is_review_level = false;
+        self.comment_is_file_level = false;
+        self.comment_line = None;
+        self.comment_line_range = None;
+        self.editing_comment_id = None;
+        self.comment_reply_to = Some(target);
+        if resolved {
+            self.set_message("Replying to a resolved thread; it stays resolved");
+        }
+        true
+    }
+
+    /// Anchor `(path, line, side)` of the thread a reply draft answers: the
+    /// loaded thread when there is one, else the snapshot stored on the draft.
+    /// `None` for review-level threads.
+    pub(crate) fn reply_thread_anchor(&self, reply_idx: usize) -> Option<(PathBuf, u32, LineSide)> {
+        let target = self
+            .session
+            .reply_comments
+            .get(reply_idx)?
+            .reply_to
+            .as_deref()?;
+        if let Some(thread) = self
+            .forge_review_threads
+            .iter()
+            .find(|thread| thread.id == target.thread_id)
+        {
+            return Some((
+                PathBuf::from(&thread.path),
+                thread.line?,
+                thread.side.line_side(),
+            ));
+        }
+        Some((
+            PathBuf::from(target.path.as_ref()?),
+            target.line?,
+            target.side?,
+        ))
+    }
+
     fn find_comment_at_cursor(&self) -> Option<CommentLocation> {
         let target = self.diff_state.cursor_line;
         let commit_set = self.selected_commit_set();
         match self.line_annotations.get(target) {
+            Some(AnnotatedLine::ReplyDraft { reply_idx }) => {
+                // Absolute index into `reply_comments`; guard stale rows.
+                self.session.reply_comments.get(*reply_idx)?;
+                Some(CommentLocation::Reply { index: *reply_idx })
+            }
             Some(AnnotatedLine::ReviewComment { comment_idx }) => Some(CommentLocation::Review {
                 index: *comment_idx,
             }),
@@ -724,11 +932,7 @@ impl App {
                     .to_string_lossy();
                 self.forge_review_threads.iter().position(|thread| {
                     thread.path == path
-                        && self
-                            .session
-                            .remote_comments_visibility
-                            .render_decision(thread)
-                            .is_some()
+                        && self.thread_render_decision(thread).is_some()
                         && match thread.side {
                             RemoteCommentSide::Left => thread.line == *old_lineno,
                             RemoteCommentSide::Right => thread.line == *new_lineno,
@@ -785,8 +989,9 @@ impl App {
     /// True if two annotation rows belong to the same rendered comment.
     /// `AnnotatedLine` is not `Eq`, so compare the identifying fields.
     fn same_comment(a: &AnnotatedLine, b: &AnnotatedLine) -> bool {
-        use AnnotatedLine::{FileComment, LineComment, ReviewComment};
+        use AnnotatedLine::{FileComment, LineComment, ReplyDraft, ReviewComment};
         match (a, b) {
+            (ReplyDraft { reply_idx: x }, ReplyDraft { reply_idx: y }) => x == y,
             (ReviewComment { comment_idx: x }, ReviewComment { comment_idx: y }) => x == y,
             (
                 FileComment {
@@ -902,13 +1107,28 @@ impl App {
                     self.comment_is_review_level = true;
                     self.comment_is_file_level = false;
                     self.comment_line = None;
+                    self.comment_reply_to = None;
                     self.editing_comment_id = Some(comment.id.clone());
                     return true;
                 }
             }
-            // Reply drafts are edited from their thread row (S4); the cursor
-            // lookup never yields one yet.
-            Some(CommentLocation::Reply { .. }) => {}
+            Some(CommentLocation::Reply { index }) => {
+                if let Some(comment) = self.session.reply_comments.get(index) {
+                    self.input_mode = InputMode::Comment;
+                    self.diff_state.scroll_x = 0;
+                    self.comment_buffer = comment.content.clone();
+                    self.comment_cursor =
+                        self.comment_current_line_cursor(block_start, cursor_at_end);
+                    self.comment_type = comment.comment_type.clone();
+                    self.comment_is_review_level = false;
+                    self.comment_is_file_level = false;
+                    self.comment_line = None;
+                    self.comment_line_range = None;
+                    self.comment_reply_to = comment.reply_to.as_deref().cloned();
+                    self.editing_comment_id = Some(comment.id.clone());
+                    return true;
+                }
+            }
             Some(CommentLocation::File { path, index }) => {
                 if let Some(review) = self.session.files.get(&path)
                     && let Some(comment) = review.file_comments.get(index)
@@ -922,6 +1142,7 @@ impl App {
                     self.comment_is_review_level = false;
                     self.comment_is_file_level = true;
                     self.comment_line = None;
+                    self.comment_reply_to = None;
                     self.editing_comment_id = Some(comment.id.clone());
                     return true;
                 }
@@ -950,6 +1171,7 @@ impl App {
                         self.comment_is_review_level = false;
                         self.comment_is_file_level = false;
                         self.comment_line = Some((line, side));
+                        self.comment_reply_to = None;
                         self.editing_comment_id = Some(comment.id.clone());
                         return true;
                     }
@@ -973,6 +1195,7 @@ impl App {
         self.comment_is_review_level = false;
         self.comment_is_file_level = file_level;
         self.comment_line = line;
+        self.comment_reply_to = None;
     }
 
     pub fn enter_review_comment_mode(&mut self) {
@@ -987,6 +1210,7 @@ impl App {
         self.comment_line = None;
         self.comment_line_range = None;
         self.editing_comment_id = None;
+        self.comment_reply_to = None;
     }
 
     pub fn exit_comment_mode(&mut self) {
@@ -999,6 +1223,7 @@ impl App {
         self.comment_vim_pending = CommentVimPending::None;
         self.comment_is_review_level = false;
         self.editing_comment_id = None;
+        self.comment_reply_to = None;
         self.comment_line_range = None;
     }
 
@@ -1016,6 +1241,15 @@ impl App {
         // Check if we're editing an existing comment
         if let Some(editing_id) = &self.editing_comment_id {
             if let Some(comment) = self
+                .session
+                .reply_comments
+                .iter_mut()
+                .find(|c| &c.id == editing_id)
+            {
+                comment.content = content.clone();
+                comment.comment_type = self.comment_type.clone();
+                message = "Reply updated".to_string();
+            } else if let Some(comment) = self
                 .session
                 .review_comments
                 .iter_mut()
@@ -1058,6 +1292,20 @@ impl App {
                     }
                 }
             }
+        } else if let Some(target) = self.comment_reply_to.clone() {
+            // A thread belongs to the whole PR, so a reply is never
+            // commit-scoped: no commit_id stamp.
+            let request = AddCommentRequest {
+                target: CommentTarget::Reply { target },
+                content,
+                comment_type: self.comment_type.clone(),
+                author: self.username.clone(),
+                commit_id: None,
+            };
+            message = match add_comment_to_session(&mut self.session, request) {
+                Ok(_) => "Reply added".to_string(),
+                Err(e) => format!("Error: Could not save comment: {e}"),
+            };
         } else if self.comment_is_review_level {
             let request = AddCommentRequest {
                 target: CommentTarget::Review,

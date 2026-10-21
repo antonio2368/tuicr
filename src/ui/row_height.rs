@@ -63,11 +63,7 @@ pub(crate) fn annotation_row_height(app: &App, idx: usize) -> usize {
             .forge_review_threads
             .get(*thread_idx)
             .and_then(|thread| {
-                let muted = app
-                    .session
-                    .remote_comments_visibility
-                    .render_decision(thread)
-                    .unwrap_or(false);
+                let muted = app.thread_render_decision(thread).unwrap_or(false);
                 let row = repeated_annotation_row(app, idx, annotation);
                 comment_panel::format_remote_thread_lines(
                     &app.theme,
@@ -81,6 +77,20 @@ pub(crate) fn annotation_row_height(app: &App, idx: usize) -> usize {
                 .nth(row)
             })
             .map_or(1, |line| formatted_line_height(line, viewport_width)),
+
+        // A draft is formatted for its placement (in its thread, or alone in
+        // the review section); measure the row like a remote thread row.
+        AnnotatedLine::ReplyDraft { reply_idx } => {
+            let row = repeated_annotation_row(app, idx, annotation);
+            diff_view::format_reply_draft(
+                app,
+                *reply_idx,
+                app.diff_state.viewport_width.saturating_sub(1),
+            )
+            .into_iter()
+            .nth(row)
+            .map_or(1, |line| formatted_line_height(line, viewport_width))
+        }
 
         // Pre-wrapped by comment_panel::wrap_segments to inner width - 1.
         AnnotatedLine::ReviewComment { .. }
@@ -118,26 +128,36 @@ pub(crate) fn annotation_row_height(app: &App, idx: usize) -> usize {
 }
 
 fn repeated_annotation_row(app: &App, idx: usize, annotation: &AnnotatedLine) -> usize {
-    app.line_annotations[..idx]
-        .iter()
-        .rev()
-        .take_while(|candidate| match (candidate, annotation) {
+    let mut row = 0;
+    for candidate in app.line_annotations[..idx].iter().rev() {
+        match (candidate, annotation) {
             (
                 AnnotatedLine::RemoteReviewSummaryLine {
                     summary_idx: candidate,
                 },
                 AnnotatedLine::RemoteReviewSummaryLine { summary_idx },
-            ) => candidate == summary_idx,
+            ) if candidate == summary_idx => row += 1,
             (
                 AnnotatedLine::RemoteThreadLine {
                     thread_idx: candidate,
                     ..
                 },
                 AnnotatedLine::RemoteThreadLine { thread_idx, .. },
-            ) => candidate == thread_idx,
-            _ => false,
-        })
-        .count()
+            ) if candidate == thread_idx => row += 1,
+            // Reply-draft rows sit between a thread's last comment row and
+            // its footer. They are not rows of the thread's own box, so the
+            // footer's row is counted past them.
+            (AnnotatedLine::ReplyDraft { .. }, AnnotatedLine::RemoteThreadLine { .. }) => {}
+            (
+                AnnotatedLine::ReplyDraft {
+                    reply_idx: candidate,
+                },
+                AnnotatedLine::ReplyDraft { reply_idx },
+            ) if candidate == reply_idx => row += 1,
+            _ => break,
+        }
+    }
+    row
 }
 
 fn formatted_line_height(mut line: Line<'static>, viewport_width: usize) -> usize {
@@ -382,6 +402,7 @@ fn full_row_text(app: &App, annotation: &AnnotatedLine) -> String {
         | AnnotatedLine::FileComment { .. }
         | AnnotatedLine::LineComment { .. }
         | AnnotatedLine::IssueComment { .. }
+        | AnnotatedLine::ReplyDraft { .. }
         | AnnotatedLine::RemoteThreadLine { .. } => indicator.to_string(),
     }
 }
@@ -653,6 +674,22 @@ mod tests {
                 url: "https://example.com/comment".to_string(),
             }],
         }];
+        // A reply draft inside the thread and one whose thread is gone, both
+        // long enough to wrap in the narrow parity viewports.
+        for (thread_id, body) in [("thread-1", "in thread "), ("gone", "alone ")] {
+            app.session.reply_comments.push(
+                Comment::new(body.repeat(14), CommentType::from_id("issue"), None).with_reply_to(
+                    crate::model::comment::ReplyTarget {
+                        thread_id: thread_id.to_string(),
+                        root_comment_id: None,
+                        path: Some("src/lib.rs".to_string()),
+                        line: Some(31),
+                        side: None,
+                        root_author: Some("reviewer".to_string()),
+                    },
+                ),
+            );
+        }
         // `sort_files_by_directory` reorders diff_files by parent directory,
         // so `assets/logo.png` lands before `src/lib.rs`; find the code file
         // by path rather than assuming its post-sort index.
@@ -746,6 +783,7 @@ mod tests {
             AnnotatedLine::LineComment { .. } => Some("LineComment"),
             AnnotatedLine::FileComment { .. } => Some("FileComment"),
             AnnotatedLine::RemoteThreadLine { .. } => Some("RemoteThreadLine"),
+            AnnotatedLine::ReplyDraft { .. } => Some("ReplyDraft"),
             AnnotatedLine::Spacing => Some("Spacing"),
             AnnotatedLine::BinaryOrEmpty { .. } => Some("BinaryOrEmpty"),
             AnnotatedLine::ReviewedBanner { .. } => Some("ReviewedBanner"),
@@ -778,6 +816,7 @@ mod tests {
             "LineComment",
             "FileComment",
             "RemoteThreadLine",
+            "ReplyDraft",
             "Spacing",
             "BinaryOrEmpty",
         ]

@@ -1589,7 +1589,7 @@ fn remote_thread(id: &str, resolved: bool) -> crate::forge::remote_comments::Rem
     }
 }
 
-fn reply_draft(thread_id: &str, body: &str) -> Comment {
+pub(super) fn reply_draft(thread_id: &str, body: &str) -> Comment {
     Comment::new(body.to_string(), CommentType::from_id("issue"), None).with_reply_to(
         crate::model::comment::ReplyTarget {
             thread_id: thread_id.to_string(),
@@ -1603,7 +1603,7 @@ fn reply_draft(thread_id: &str, body: &str) -> Comment {
 }
 
 /// PR app with a reply-capable backend and one loaded thread `PRRT_1`.
-fn make_reply_app(supports_replies: bool) -> App {
+pub(super) fn make_reply_app(supports_replies: bool) -> App {
     let mut app = make_pr_app_with_single_modified_file("src/lib.rs");
     app.forge_backend = Some(Box::new(ReplyCapableBackend { supports_replies }));
     app.forge_review_threads = vec![remote_thread("PRRT_1", false)];
