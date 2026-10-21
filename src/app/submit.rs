@@ -570,6 +570,7 @@ impl App {
     /// threads, so keeping the locals would double-render every line.
     pub fn prune_locked_comments(&mut self) {
         self.session.review_comments.retain(|c| !c.is_locked());
+        self.session.reply_comments.retain(|c| !c.is_locked());
         for review in self.session.files.values_mut() {
             review.file_comments.retain(|c| !c.is_locked());
             for comments in review.line_comments.values_mut() {

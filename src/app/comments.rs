@@ -535,6 +535,11 @@ impl App {
                 .review_comments
                 .get(index)
                 .is_some_and(|c| c.is_locked()),
+            CommentLocation::Reply { index } => self
+                .session
+                .reply_comments
+                .get(index)
+                .is_some_and(|c| c.is_locked()),
             CommentLocation::File { path, index } => self
                 .session
                 .files
@@ -646,6 +651,11 @@ impl App {
                 .review_comments
                 .get(index)
                 .map(|c| c.content.clone()),
+            CommentLocation::Reply { index } => self
+                .session
+                .reply_comments
+                .get(index)
+                .map(|c| c.content.clone()),
             CommentLocation::File { path, index } => self
                 .session
                 .files
@@ -755,6 +765,7 @@ impl App {
         }
         let message = match location {
             CommentLocation::Review { .. } => "Review comment deleted".to_string(),
+            CommentLocation::Reply { .. } => "Reply deleted".to_string(),
             CommentLocation::File { .. } => "Comment deleted".to_string(),
             CommentLocation::Line { line, .. } => format!("Comment on line {line} deleted"),
         };
@@ -905,6 +916,9 @@ impl App {
                     return true;
                 }
             }
+            // Reply drafts are edited from their thread row (S4); the cursor
+            // lookup never yields one yet.
+            Some(CommentLocation::Reply { .. }) => {}
             Some(CommentLocation::File { path, index }) => {
                 if let Some(review) = self.session.files.get(&path)
                     && let Some(comment) = review.file_comments.get(index)

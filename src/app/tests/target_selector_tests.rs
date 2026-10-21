@@ -1740,6 +1740,54 @@ fn should_carry_draft_comments_for_unchanged_files_when_pr_head_advances() {
 }
 
 #[test]
+fn should_carry_reply_drafts_but_not_submitted_replies_when_pr_head_advances() {
+    // given an app in PR mode with a reply draft and a submitted reply
+    let _reviews = TestReviewsDir::new();
+    let mut app = build_app();
+    let summary = sample_pr(424257, "head-a");
+    let mut details_a = test_pr_details(424257, "head-a");
+    details_a.head_sha = "aaaaaaaaaaaaaaaa".to_string();
+    let backend_a = Box::new(FakeForgeBackend::open_pr_details(
+        details_a.clone(),
+        two_file_patch("new changed"),
+    ));
+    app.open_pr_with_backend(&summary, backend_a, None).unwrap();
+    let target = crate::model::comment::ReplyTarget {
+        thread_id: "PRRT_1".to_string(),
+        root_comment_id: None,
+        path: Some("src/changed.rs".to_string()),
+        line: Some(1),
+        side: None,
+        root_author: None,
+    };
+    app.session.reply_comments.push(
+        Comment::new("draft reply".to_string(), CommentType::None, None)
+            .with_reply_to(target.clone()),
+    );
+    let mut submitted =
+        Comment::new("posted reply".to_string(), CommentType::None, None).with_reply_to(target);
+    submitted.lifecycle_state = crate::model::comment::CommentLifecycleState::Submitted;
+    app.session.reply_comments.push(submitted);
+    app.save_current_session_merging_external().unwrap();
+
+    // when the PR head advances
+    let mut details_b = details_a.clone();
+    details_b.head_sha = "bbbbbbbbbbbbbbbb".to_string();
+    let backend_b = Box::new(FakeForgeBackend::open_pr_details(
+        details_b,
+        two_file_plus_added_patch(),
+    ));
+    let head_changed = app
+        .reload_pull_request_with_backend(backend_b, None)
+        .unwrap();
+
+    // then only the draft reply follows the PR to the new head
+    assert!(head_changed);
+    assert_eq!(app.session.reply_comments.len(), 1);
+    assert_eq!(app.session.reply_comments[0].content, "draft reply");
+}
+
+#[test]
 fn should_carry_reviewed_marks_for_unchanged_files_when_pr_head_advances() {
     // given an app already in PR mode with two reviewed files at head A
     let mut app = build_app();

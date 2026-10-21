@@ -18,6 +18,9 @@ pub(crate) enum CommentLocation {
     Review {
         index: usize,
     },
+    Reply {
+        index: usize,
+    },
     File {
         path: PathBuf,
         index: usize,
@@ -134,6 +137,11 @@ pub struct ReviewSession {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub review_comments: Vec<Comment>,
+    /// Reply drafts to existing remote threads. Kept apart from
+    /// `files[*].line_comments` so no path that posts new inline threads can
+    /// send a reply as a duplicate thread. Each entry has `reply_to` set.
+    #[serde(default)]
+    pub reply_comments: Vec<Comment>,
     pub files: HashMap<PathBuf, FileReview>,
     pub session_notes: Option<String>,
 }
@@ -164,6 +172,7 @@ impl ReviewSession {
             created_at: now,
             updated_at: now,
             review_comments: Vec::new(),
+            reply_comments: Vec::new(),
             files: HashMap::new(),
             session_notes: None,
         }
@@ -246,6 +255,16 @@ impl ReviewSession {
                     return true;
                 }
             }
+            CommentLocation::Reply { index } => {
+                if self
+                    .reply_comments
+                    .get(*index)
+                    .is_some_and(|comment| !comment.is_locked())
+                {
+                    self.reply_comments.remove(*index);
+                    return true;
+                }
+            }
             CommentLocation::File { path, index } => {
                 if let Some(review) = self.get_file_mut(path)
                     && review
@@ -286,6 +305,11 @@ impl ReviewSession {
                 return Some(CommentLocation::Review { index });
             }
         }
+        for (index, comment) in self.reply_comments.iter().enumerate() {
+            if comment.id == comment_id {
+                return Some(CommentLocation::Reply { index });
+            }
+        }
         for (path, review) in &self.files {
             for (index, comment) in review.file_comments.iter().enumerate() {
                 if comment.id == comment_id {
@@ -312,11 +336,14 @@ impl ReviewSession {
     }
 
     pub fn has_comments(&self) -> bool {
-        !self.review_comments.is_empty() || self.files.values().any(|f| f.comment_count() > 0)
+        !self.review_comments.is_empty()
+            || !self.reply_comments.is_empty()
+            || self.files.values().any(|f| f.comment_count() > 0)
     }
 
     pub fn comment_count(&self) -> usize {
         self.review_comments.len()
+            + self.reply_comments.len()
             + self
                 .files
                 .values()
@@ -325,9 +352,11 @@ impl ReviewSession {
     }
 
     pub fn clear_comments(&mut self, scope: ClearScope) -> (usize, usize) {
-        let mut cleared = self.review_comments.len();
+        // Replies are not file-scoped, so every scope clears them.
+        let mut cleared = self.review_comments.len() + self.reply_comments.len();
         let mut unreviewed = 0;
         self.review_comments.clear();
+        self.reply_comments.clear();
         for file in self.files.values_mut() {
             cleared += file.comment_count();
             file.file_comments.clear();
@@ -866,6 +895,113 @@ mod tests {
             comment.commit_id, None,
             "comment JSON without commit_id must default to None"
         );
+    }
+
+    fn reply_draft(content: &str) -> Comment {
+        use crate::model::comment::ReplyTarget;
+        Comment::new(content.to_string(), CommentType::None, None).with_reply_to(ReplyTarget {
+            thread_id: "PRRT_abc".to_string(),
+            root_comment_id: Some("root-1".to_string()),
+            path: Some("src/lib.rs".to_string()),
+            line: Some(7),
+            side: Some(LineSide::Old),
+            root_author: Some("alice".to_string()),
+        })
+    }
+
+    #[test]
+    fn should_round_trip_reply_comment_on_session() {
+        // given a session with a reply draft
+        let mut session = test_session();
+        let reply = reply_draft("thanks, fixed");
+        session.reply_comments.push(reply.clone());
+
+        // when serialized and restored
+        let json = serde_json::to_string(&session).unwrap();
+        let restored: ReviewSession = serde_json::from_str(&json).unwrap();
+
+        // then the reply and its target survive
+        assert_eq!(restored.reply_comments, vec![reply]);
+    }
+
+    #[test]
+    fn should_default_reply_comments_for_legacy_session_json() {
+        // given a session JSON saved before reply_comments existed
+        // when
+        let session: ReviewSession =
+            serde_json::from_str(LEGACY_SESSION_JSON).expect("legacy session should parse");
+        // then
+        assert!(session.reply_comments.is_empty());
+    }
+
+    #[test]
+    fn should_default_reply_to_for_legacy_comment_json() {
+        // given a comment JSON saved before reply_to existed
+        let json = r#"{
+            "id": "legacy-id",
+            "content": "old note",
+            "comment_type": "note",
+            "created_at": "2024-01-01T00:00:00Z",
+            "line_context": null,
+            "side": null,
+            "line_range": null
+        }"#;
+        // when
+        let comment: Comment = serde_json::from_str(json).unwrap();
+        // then
+        assert_eq!(comment.reply_to, None);
+    }
+
+    #[test]
+    fn should_find_and_remove_reply_comment_by_id() {
+        // given a session with a reply draft
+        let mut session = test_session();
+        let reply = reply_draft("reply");
+        let id = reply.id.clone();
+        session.reply_comments.push(reply);
+
+        // when
+        let location = session.find_comment_by_id(&id).unwrap();
+
+        // then it is found as a reply and can be removed
+        assert!(matches!(location, CommentLocation::Reply { index: 0 }));
+        assert!(session.remove_comment(&location));
+        assert!(session.reply_comments.is_empty());
+    }
+
+    #[test]
+    fn should_refuse_to_remove_locked_reply() {
+        // given a locked reply
+        let mut session = test_session();
+        let mut reply = reply_draft("posted");
+        reply.lifecycle_state = crate::model::comment::CommentLifecycleState::Submitted;
+        session.reply_comments.push(reply);
+
+        // when
+        let removed = session.remove_comment(&CommentLocation::Reply { index: 0 });
+
+        // then
+        assert!(!removed);
+        assert_eq!(session.reply_comments.len(), 1);
+    }
+
+    #[test]
+    fn should_count_and_clear_reply_comments() {
+        // given a session with only a reply draft
+        let mut session = test_session();
+        assert!(!session.has_comments());
+        session.reply_comments.push(reply_draft("reply"));
+
+        // then it counts as a comment
+        assert!(session.has_comments());
+        assert_eq!(session.comment_count(), 1);
+
+        // when cleared with the narrowest scope
+        let (cleared, _) = session.clear_comments(ClearScope::CommentsOnly);
+
+        // then the reply is cleared and counted
+        assert_eq!(cleared, 1);
+        assert!(session.reply_comments.is_empty());
     }
 
     #[test]

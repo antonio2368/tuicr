@@ -1059,6 +1059,7 @@ struct StoredComment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StoredCommentLocation {
     Review,
+    Reply,
     File { path: PathBuf },
     Line { path: PathBuf, line: u32 },
 }

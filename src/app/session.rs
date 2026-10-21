@@ -320,6 +320,7 @@ impl App {
 
     fn comment_count(session: &ReviewSession) -> usize {
         session.review_comments.len()
+            + session.reply_comments.len()
             + session
                 .files
                 .values()
@@ -334,6 +335,16 @@ impl App {
                 comment.id.clone(),
                 StoredComment {
                     location: StoredCommentLocation::Review,
+                    comment: comment.clone(),
+                },
+            );
+        }
+
+        for comment in &session.reply_comments {
+            comments.insert(
+                comment.id.clone(),
+                StoredComment {
+                    location: StoredCommentLocation::Reply,
                     comment: comment.clone(),
                 },
             );
@@ -375,6 +386,9 @@ impl App {
             StoredCommentLocation::Review => {
                 session.review_comments.push(stored.comment);
             }
+            StoredCommentLocation::Reply => {
+                session.reply_comments.push(stored.comment);
+            }
             StoredCommentLocation::File { path } => {
                 if let Some(review) = session.files.get_mut(&path) {
                     review.file_comments.push(stored.comment);
@@ -399,6 +413,15 @@ impl App {
             .position(|comment| comment.id == id)
         {
             session.review_comments.remove(index);
+            return true;
+        }
+
+        if let Some(index) = session
+            .reply_comments
+            .iter()
+            .position(|comment| comment.id == id)
+        {
+            session.reply_comments.remove(index);
             return true;
         }
 
@@ -640,10 +663,19 @@ impl App {
             .filter(|comment| !comment.is_locked())
             .cloned()
             .collect();
+        // Thread ids survive a push, so reply drafts follow the PR whatever
+        // their file did; the submit preflight drops replies whose thread is gone.
+        let reply_comments = previous
+            .reply_comments
+            .iter()
+            .filter(|comment| !comment.is_locked())
+            .cloned()
+            .collect();
 
         ReviewSession {
             files,
             review_comments,
+            reply_comments,
             ..next
         }
     }

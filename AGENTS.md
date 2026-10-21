@@ -196,6 +196,7 @@ Repository-managed agent integrations:
 
 - Persisted review state with `files: HashMap<PathBuf, FileReview>`
 - Each `FileReview` has: `reviewed: bool`, `reviewed_hunks: BTreeSet<String>`, `file_comments: Vec<Comment>`, `line_comments: HashMap<u32, Vec<Comment>>`
+- `reply_comments: Vec<Comment>` holds reply drafts to existing remote threads (each has `Comment.reply_to: Some(ReplyTarget)`). They are deliberately kept out of `line_comments`: every path that walks `files[*].line_comments` posts a NEW inline thread, so a reply stored there could be posted as a duplicate thread, and an older tuicr would do so. A reply does not need its file in `session.files`. Any code that enumerates a session's comments (count, clear, merge, prune, find/remove by id) must also walk `reply_comments`
 
 **ReviewStore** (`src/review_store.rs`):
 

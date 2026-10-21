@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 
 use crate::error::{Result, TuicrError};
+use crate::model::comment::ReplyTarget;
 use crate::model::{ClearScope, Comment, CommentType, LineRange, LineSide, ReviewSession};
 use crate::persistence::manifest::{ManifestEntry, ManifestKind};
 use crate::persistence::storage;
@@ -229,6 +230,11 @@ pub struct AddCommentRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommentTarget {
     Review,
+    /// Reply draft to an existing remote thread. Stored in
+    /// `session.reply_comments`; the file need not be in the session.
+    Reply {
+        target: ReplyTarget,
+    },
     File {
         path: PathBuf,
     },
@@ -264,6 +270,15 @@ pub fn add_comment_to_session(
         CommentTarget::Review => {
             let comment = Comment::new(content, request.comment_type, None).with_author(author);
             session.review_comments.push(comment.clone());
+            comment
+        }
+        CommentTarget::Reply { target } => {
+            // A thread belongs to the whole PR, not to one commit, so a reply
+            // is never commit-scoped.
+            let comment = Comment::new(content, request.comment_type, None)
+                .with_author(author)
+                .with_reply_to(target);
+            session.reply_comments.push(comment.clone());
             comment
         }
         CommentTarget::File { path } => {
@@ -327,6 +342,40 @@ mod tests {
         );
         session.add_file(PathBuf::from("src/main.rs"), FileStatus::Modified, 0);
         session
+    }
+
+    #[test]
+    fn should_add_reply_comment_without_file_in_session() {
+        // given a session that does not contain the thread's file
+        let mut session = test_session(PathBuf::from("/repo"));
+
+        // when
+        let comment = add_comment_to_session(
+            &mut session,
+            AddCommentRequest {
+                target: CommentTarget::Reply {
+                    target: ReplyTarget {
+                        thread_id: "PRRT_x".to_string(),
+                        root_comment_id: None,
+                        path: Some("gone.rs".to_string()),
+                        line: Some(3),
+                        side: None,
+                        root_author: None,
+                    },
+                },
+                content: " reply ".to_string(),
+                comment_type: CommentType::None,
+                author: "bot".to_string(),
+                commit_id: None,
+            },
+        )
+        .unwrap();
+
+        // then it lands only in reply_comments
+        assert_eq!(session.reply_comments, vec![comment.clone()]);
+        assert_eq!(comment.reply_to.unwrap().thread_id, "PRRT_x");
+        assert!(session.review_comments.is_empty());
+        assert!(session.files.values().all(|f| f.comment_count() == 0));
     }
 
     #[test]

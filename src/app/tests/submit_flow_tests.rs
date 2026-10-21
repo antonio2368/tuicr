@@ -861,6 +861,25 @@ fn should_prune_locked_comments_across_all_buckets() {
 }
 
 #[test]
+fn should_prune_locked_replies_and_keep_reply_drafts() {
+    // given a locked reply and a local reply draft
+    let mut app = make_pr_app_with_single_modified_file("src/lib.rs");
+    let mut locked = Comment::new("posted".to_string(), CommentType::None, None);
+    locked.lifecycle_state = CommentLifecycleState::Submitted;
+    let draft = Comment::new("draft".to_string(), CommentType::None, None);
+    let draft_id = draft.id.clone();
+    app.session.reply_comments.push(locked);
+    app.session.reply_comments.push(draft);
+
+    // when
+    app.prune_locked_comments();
+
+    // then only the draft survives
+    assert_eq!(app.session.reply_comments.len(), 1);
+    assert_eq!(app.session.reply_comments[0].id, draft_id);
+}
+
+#[test]
 fn should_keep_locked_line_comments_when_remote_thread_refetch_fails() {
     let mut app = make_pr_app_with_single_modified_file("src/lib.rs");
     let mut line_locked = line_comment(LineSide::New, Some(11), None);

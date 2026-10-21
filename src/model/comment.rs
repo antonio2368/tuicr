@@ -151,6 +151,31 @@ fn default_author() -> String {
     DEFAULT_AUTHOR.to_string()
 }
 
+/// The remote thread a reply draft answers.
+///
+/// Reply drafts live in `ReviewSession::reply_comments`, never in
+/// `line_comments`, so no path that posts new inline threads can pick one up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTarget {
+    /// Forge thread id (GitHub `PRRT_...`, GitLab discussion id, Gerrit root
+    /// comment uuid, Bitbucket/Azure numeric thread id).
+    pub thread_id: String,
+    /// Forge id of the thread's root comment. Gerrit, Bitbucket and Azure
+    /// reply to a comment, not to a thread.
+    #[serde(default)]
+    pub root_comment_id: Option<String>,
+    /// Snapshot of the thread anchor, for display when the thread is not
+    /// loaded. `None` line = review-level thread.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub side: Option<LineSide>,
+    #[serde(default)]
+    pub root_author: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub id: String,
@@ -192,6 +217,12 @@ pub struct Comment {
     /// comments are always shown.
     #[serde(default)]
     pub commit_id: Option<String>,
+    /// Set for a reply draft to an existing remote thread. Such comments are
+    /// stored in `ReviewSession::reply_comments`. Legacy session JSON
+    /// rehydrates as `None`. Boxed to keep `Comment` small (it is embedded by
+    /// value in large enums).
+    #[serde(default)]
+    pub reply_to: Option<Box<ReplyTarget>>,
 }
 
 impl Comment {
@@ -209,6 +240,7 @@ impl Comment {
             remote_review_id: None,
             remote_comment_id: None,
             commit_id: None,
+            reply_to: None,
         }
     }
 
@@ -232,6 +264,7 @@ impl Comment {
             remote_review_id: None,
             remote_comment_id: None,
             commit_id: None,
+            reply_to: None,
         }
     }
 
@@ -249,6 +282,12 @@ impl Comment {
     /// a different commit (or subset) is selected.
     pub fn with_commit_id(mut self, commit_id: impl Into<String>) -> Self {
         self.commit_id = Some(commit_id.into());
+        self
+    }
+
+    /// Builder: mark this comment as a reply to a remote thread.
+    pub fn with_reply_to(mut self, reply_to: ReplyTarget) -> Self {
+        self.reply_to = Some(Box::new(reply_to));
         self
     }
 

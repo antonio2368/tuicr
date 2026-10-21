@@ -1067,6 +1067,33 @@ mod tests {
     }
 
     #[test]
+    fn should_keep_session_with_only_reply_when_deleting_if_empty() {
+        // given a session whose only content is a reply draft
+        let _g = with_test_reviews_dir();
+        let repo = make_repo();
+        let mut session = make_local_session(
+            repo,
+            "abc1234",
+            Some("main"),
+            SessionDiffSource::WorkingTree,
+            None,
+        );
+        session.reply_comments.push(Comment::new(
+            "keep me".to_string(),
+            CommentType::from_id("note"),
+            None,
+        ));
+        let path = save_session(&session).unwrap();
+
+        // when
+        let deleted = delete_session_if_empty(&path).unwrap();
+
+        // then
+        assert!(!deleted);
+        assert!(path.exists());
+    }
+
+    #[test]
     fn should_keep_session_with_reviewed_files_when_deleting_if_empty() {
         let _g = with_test_reviews_dir();
         let repo = make_repo();

@@ -58,6 +58,28 @@ fn should_merge_external_comment_without_losing_local_comment() {
 }
 
 #[test]
+fn should_merge_external_reply_without_losing_local_reply() {
+    // given a local reply and an external reply added to the same session
+    let base = test_session();
+    let mut current = base.clone();
+    let mut latest = base.clone();
+    current.reply_comments.push(comment("local", "from tui"));
+    latest.reply_comments.push(comment("external", "from cli"));
+
+    // when
+    let changed = App::merge_external_session_changes(&mut current, &base, &latest);
+
+    // then both replies are kept, in reply_comments
+    let ids: Vec<_> = current
+        .reply_comments
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(changed, 1);
+    assert_eq!(ids, vec!["local", "external"]);
+}
+
+#[test]
 fn should_not_resurrect_locally_deleted_comment_when_disk_is_unchanged() {
     let mut base = test_session();
     push_file_comment(&mut base, "deleted", "old");

@@ -572,6 +572,7 @@ fn line_location(path: &str, start_line: u32, end_line: u32, side: Option<LineSi
 fn target_location(target: &CommentTarget) -> String {
     match target {
         CommentTarget::Review => "review".to_string(),
+        CommentTarget::Reply { target } => format!("reply to {}", target.thread_id),
         CommentTarget::File { path } => path.display().to_string(),
         CommentTarget::Line { path, line, side } => {
             line_location(&path.to_string_lossy(), *line, *line, Some(*side))
@@ -646,6 +647,9 @@ impl CommentOutput {
     fn from_target(target: &CommentTarget, comment: &Comment) -> Self {
         let (path, start_line, end_line, side) = match target {
             CommentTarget::Review => (None, None, None, None),
+            CommentTarget::Reply { target } => {
+                (target.path.clone(), target.line, target.line, target.side)
+            }
             CommentTarget::File { path } => (Some(path.display().to_string()), None, None, None),
             CommentTarget::Line { path, line, side } => (
                 Some(path.display().to_string()),
