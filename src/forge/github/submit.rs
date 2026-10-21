@@ -33,6 +33,63 @@ pub fn build_review_payload(
     Value::Object(payload)
 }
 
+/// GraphQL mutation that adds a reply to an existing review thread, attached
+/// to a pending review. The pending review is published (or kept as a draft)
+/// by the caller afterwards.
+const ADD_THREAD_REPLY_MUTATION: &str = "mutation($reviewId: ID!, $threadId: ID!, $body: String!) { \
+addPullRequestReviewThreadReply(input: {pullRequestReviewId: $reviewId, \
+pullRequestReviewThreadId: $threadId, body: $body}) { comment { id } } }";
+
+/// Name of the mutation field that `parse_graphql_mutation_errors` expects
+/// in `data` for a successful reply.
+pub const ADD_THREAD_REPLY_FIELD: &str = "addPullRequestReviewThreadReply";
+
+/// Build the stdin JSON (`{query, variables}`) for `gh api graphql --input -`
+/// that replies to `thread_id` inside the pending review `review_node_id`.
+pub fn build_reply_mutation_payload(review_node_id: &str, thread_id: &str, body: &str) -> String {
+    serde_json::json!({
+        "query": ADD_THREAD_REPLY_MUTATION,
+        "variables": {
+            "reviewId": review_node_id,
+            "threadId": thread_id,
+            "body": body,
+        },
+    })
+    .to_string()
+}
+
+/// Build the JSON body for `POST .../reviews/<id>/events`, which publishes a
+/// pending review. `event` is the GitHub event string (`COMMENT`, ...).
+pub fn build_submit_review_payload(event: &str, body: &str) -> String {
+    serde_json::json!({ "event": event, "body": body }).to_string()
+}
+
+/// Check a GraphQL mutation response. GitHub returns HTTP 200 with an
+/// `errors` array for failed mutations, so exit status alone is not enough:
+/// a non-empty `errors` array, or a missing/null `data.<field>`, is a failure.
+/// Returns the error text to show to the user.
+pub fn parse_graphql_mutation_errors(output: &str, field: &str) -> Result<(), String> {
+    let value: Value = serde_json::from_str(output)
+        .map_err(|err| format!("unreadable GraphQL response: {err}"))?;
+    if let Some(errors) = value.get("errors").and_then(Value::as_array)
+        && !errors.is_empty()
+    {
+        let messages: Vec<&str> = errors
+            .iter()
+            .map(|e| {
+                e.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+            })
+            .collect();
+        return Err(messages.join("; "));
+    }
+    match value.get("data").and_then(|d| d.get(field)) {
+        Some(v) if !v.is_null() => Ok(()),
+        _ => Err(format!("GraphQL response missing `data.{field}`")),
+    }
+}
+
 fn inline_comment_json(comment: &InlineComment) -> Value {
     let mut obj = Map::new();
     obj.insert(
@@ -70,6 +127,48 @@ mod tests {
             body: "[ISSUE] boom".to_string(),
             comment_id: "test-comment-id".to_string(),
         }
+    }
+
+    #[test]
+    fn should_build_reply_mutation_payload_with_variables() {
+        // given / when
+        let payload = build_reply_mutation_payload("PRR_1", "PRRT_9", "line one\n\"quoted\"");
+        // then
+        let value: Value = serde_json::from_str(&payload).unwrap();
+        assert!(
+            value["query"]
+                .as_str()
+                .unwrap()
+                .contains("addPullRequestReviewThreadReply")
+        );
+        assert_eq!(value["variables"]["reviewId"], "PRR_1");
+        assert_eq!(value["variables"]["threadId"], "PRRT_9");
+        assert_eq!(value["variables"]["body"], "line one\n\"quoted\"");
+    }
+
+    #[test]
+    fn should_reject_graphql_response_with_errors_array() {
+        // given
+        let output = r#"{"data":{"addPullRequestReviewThreadReply":null},"errors":[{"message":"Could not resolve"}]}"#;
+        // when
+        let result = parse_graphql_mutation_errors(output, ADD_THREAD_REPLY_FIELD);
+        // then
+        assert_eq!(result, Err("Could not resolve".to_string()));
+    }
+
+    #[test]
+    fn should_reject_graphql_response_missing_mutation_field() {
+        // given / when / then
+        assert!(parse_graphql_mutation_errors(r#"{"data":{}}"#, ADD_THREAD_REPLY_FIELD).is_err());
+        assert!(parse_graphql_mutation_errors("not json", ADD_THREAD_REPLY_FIELD).is_err());
+    }
+
+    #[test]
+    fn should_accept_graphql_response_with_mutation_data() {
+        // given
+        let output = r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"C_1"}}}}"#;
+        // when / then
+        assert!(parse_graphql_mutation_errors(output, ADD_THREAD_REPLY_FIELD).is_ok());
     }
 
     #[test]

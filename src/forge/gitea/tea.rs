@@ -1018,6 +1018,11 @@ where
         pr: &PullRequestDetails,
         request: CreateReviewRequest<'_>,
     ) -> Result<GhCreateReviewResponse> {
+        if !request.replies.is_empty() {
+            return Err(TuicrError::UnsupportedOperation(
+                "Gitea: replies to threads are not supported yet".to_string(),
+            ));
+        }
         let body = request.body.trim();
         check_body_requirement(request.event, body, request.comments.is_empty())?;
 
@@ -1062,6 +1067,7 @@ where
         )?;
         let review: GiteaPullReview = serde_json::from_str(&response.body)?;
         Ok(GhCreateReviewResponse {
+            node_id: None,
             id: review.id,
             html_url: review.html_url,
             state: review.state,
@@ -2233,6 +2239,7 @@ mod tests {
                     commit_id: "headsha",
                     body,
                     comments,
+                    replies: &[],
                 },
             )
             .expect("create review");
@@ -2332,6 +2339,7 @@ mod tests {
                     commit_id: "headsha",
                     body: "   ",
                     comments: &[],
+                    replies: &[],
                 },
             )
             .unwrap_err();
@@ -2350,6 +2358,7 @@ mod tests {
                     commit_id: "headsha",
                     body: "",
                     comments: &[],
+                    replies: &[],
                 },
             )
             .unwrap_err();

@@ -144,6 +144,11 @@ When you're done reviewing, send your comments wherever the work continues.
 on the right lines as a real PR review. Review-level comments become the review summary.
 Requires `gh` authenticated to the repo.
 
+Replies to existing review threads are supported on GitHub only. They post in the same review,
+through a pending review plus one reply per thread. If any reply fails, tuicr deletes the pending
+review, so nothing is half-published. GitLab, Gitea, Bitbucket, Azure DevOps, and Gerrit refuse a
+reply draft for now.
+
 ### To GitLab
 
 `:submit` offers Comment, Approve, Request changes, or Draft on a GitLab MR. Inline comments post

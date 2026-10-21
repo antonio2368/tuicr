@@ -563,6 +563,11 @@ impl ForgeBackend for AzureDevOpsBackend {
         pr: &PullRequestDetails,
         request: CreateReviewRequest<'_>,
     ) -> Result<GhCreateReviewResponse> {
+        if !request.replies.is_empty() {
+            return Err(TuicrError::UnsupportedOperation(
+                "Azure DevOps: replies to threads are not supported yet".to_string(),
+            ));
+        }
         let base = git_api_base(&pr.repository);
         let threads_url = format!("{base}/pullRequests/{}/threads", pr.number);
         let mut first_thread_id = 0u64;
@@ -649,6 +654,7 @@ impl ForgeBackend for AzureDevOpsBackend {
             SubmitEvent::Comment | SubmitEvent::Draft => "COMMENTED",
         };
         Ok(GhCreateReviewResponse {
+            node_id: None,
             id: first_thread_id,
             html_url: pr.url.clone(),
             state: state.to_string(),
@@ -1110,6 +1116,7 @@ mod tests {
             commit_id: "head111",
             body: "",
             comments: &[inline(10, GhSide::Right)],
+            replies: &[],
         };
         let resp = backend.create_review(&pr_details(), request).unwrap();
         assert_eq!(resp.id, 555);
@@ -1138,6 +1145,7 @@ mod tests {
             commit_id: "head111",
             body: "",
             comments: &[inline(4, GhSide::Left)],
+            replies: &[],
         };
         backend.create_review(&pr_details(), request).unwrap();
         let calls = shared.0.calls.lock().unwrap();
@@ -1160,6 +1168,7 @@ mod tests {
             commit_id: "head111",
             body: "",
             comments: &[],
+            replies: &[],
         };
         let resp = backend.create_review(&pr_details(), request).unwrap();
         assert_eq!(resp.state, "APPROVED");

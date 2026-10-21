@@ -46,6 +46,7 @@ impl App {
         self.forge_review_threads = Vec::new();
         self.forge_review_summaries = Vec::new();
         self.forge_review_threads_loading = false;
+        self.forge_review_threads_failed = false;
         self.pr_threads_rx = None;
         // Latest known remote head — equal to the session head at open time;
         // refreshed by future `gh pr view` calls in PR 6.
@@ -1104,6 +1105,7 @@ impl App {
     ) {
         self.forge_review_threads.clear();
         self.forge_review_threads_loading = true;
+        self.forge_review_threads_failed = false;
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.pr_threads_rx = Some(rx);
@@ -1188,6 +1190,7 @@ impl App {
                     }
                     Err(e) => {
                         self.forge_review_threads = Vec::new();
+                        self.forge_review_threads_failed = true;
                         self.set_warning(format!("Failed to load remote comments: {e}"));
                         had_error = true;
                     }

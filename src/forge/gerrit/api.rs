@@ -622,6 +622,11 @@ impl ForgeBackend for GerritBackend {
         pr: &PullRequestDetails,
         request: CreateReviewRequest<'_>,
     ) -> Result<GhCreateReviewResponse> {
+        if !request.replies.is_empty() {
+            return Err(TuicrError::UnsupportedOperation(
+                "Gerrit: replies to threads are not supported yet".to_string(),
+            ));
+        }
         if !self.http.is_authenticated() {
             return Err(TuicrError::Forge(format!(
                 "Submitting to Gerrit needs credentials. Set {USER_ENV_VAR} and \
@@ -632,6 +637,7 @@ impl ForgeBackend for GerritBackend {
         if request.event == SubmitEvent::Draft {
             self.create_drafts(pr, &request)?;
             return Ok(GhCreateReviewResponse {
+                node_id: None,
                 id: pr.number,
                 html_url: pr.url.clone(),
                 state: "PENDING".to_string(),
@@ -681,6 +687,7 @@ impl ForgeBackend for GerritBackend {
         )?;
 
         Ok(GhCreateReviewResponse {
+            node_id: None,
             id: pr.number,
             html_url: pr.url.clone(),
             state: match request.event {
@@ -1542,6 +1549,7 @@ mod tests {
                     commit_id: "abc1234",
                     body: "LGTM",
                     comments: &comments,
+                    replies: &[],
                 },
             )
             .expect("review");
@@ -1684,6 +1692,7 @@ mod tests {
                     commit_id: "abc1234",
                     body: "still thinking",
                     comments: &comments,
+                    replies: &[],
                 },
             )
             .expect("draft");
@@ -1724,6 +1733,7 @@ mod tests {
                     commit_id: "abc1234",
                     body: "still thinking",
                     comments: &comments,
+                    replies: &[],
                 },
             )
             .expect_err("the third PUT fails");
@@ -1753,6 +1763,7 @@ mod tests {
                     commit_id: "abc1234",
                     body: "still thinking",
                     comments: &[],
+                    replies: &[],
                 },
             )
             .expect_err("the first PUT fails");
@@ -1846,6 +1857,7 @@ mod tests {
                     commit_id: "abc1234",
                     body: "hi",
                     comments: &[],
+                    replies: &[],
                 },
             )
             .expect_err("should refuse");

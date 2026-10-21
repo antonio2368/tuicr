@@ -526,6 +526,11 @@ where
         pr: &PullRequestDetails,
         request: CreateReviewRequest<'_>,
     ) -> Result<GhCreateReviewResponse> {
+        if !request.replies.is_empty() {
+            return Err(TuicrError::UnsupportedOperation(
+                "GitLab: replies to threads are not supported yet".to_string(),
+            ));
+        }
         match request.event {
             SubmitEvent::Comment
             | SubmitEvent::Approve
@@ -749,6 +754,7 @@ where
         };
 
         Ok(GhCreateReviewResponse {
+            node_id: None,
             id,
             html_url: pr.url.clone(),
             state: state.to_string(),
@@ -1520,6 +1526,7 @@ mod tests {
             commit_id: "headsha1",
             body: "",
             comments: &[inline],
+            replies: &[],
         };
         backend.create_review(&pr, request).unwrap();
         let calls = backend.runner.calls.borrow();
@@ -1582,6 +1589,7 @@ mod tests {
             commit_id: "headsha1",
             body: "",
             comments: &[inline],
+            replies: &[],
         };
         backend.create_review(&pr, request).unwrap();
         let calls = backend.runner.calls.borrow();
@@ -1639,6 +1647,7 @@ mod tests {
             commit_id: "headsha1",
             body: "",
             comments: &[inline],
+            replies: &[],
         };
         backend.create_review(&pr, request).unwrap();
         let calls = backend.runner.calls.borrow();
@@ -1700,6 +1709,7 @@ mod tests {
             commit_id: "headsha1",
             body: "",
             comments: &[inline],
+            replies: &[],
         };
         backend.create_review(&pr, request).unwrap();
         let calls = backend.runner.calls.borrow();
@@ -1743,6 +1753,7 @@ mod tests {
             commit_id: "headsha1",
             body: "",
             comments: &[inline],
+            replies: &[],
         };
         backend.create_review(&pr, request).unwrap();
         let calls = backend.runner.calls.borrow();
@@ -1780,6 +1791,7 @@ mod tests {
             commit_id: "headsha1",
             body: "",
             comments: &[inline],
+            replies: &[],
         };
         backend.create_review(&pr, request).unwrap();
         let calls = backend.runner.calls.borrow();
@@ -1824,6 +1836,7 @@ mod tests {
             commit_id: "headsha1",
             body: "",
             comments: &[inline],
+            replies: &[],
         };
         let response = backend.create_review(&pr, request).unwrap();
         assert_eq!(response.state, "COMMENTED");
@@ -1870,6 +1883,7 @@ mod tests {
             commit_id: "headsha1",
             body: "overall please address the comments",
             comments: &[inline],
+            replies: &[],
         };
         let response = backend.create_review(&pr, request).unwrap();
         assert_eq!(response.state, "CHANGES_REQUESTED");
@@ -1946,6 +1960,7 @@ mod tests {
             commit_id: "headsha1",
             body: "",
             comments: &[inline],
+            replies: &[],
         };
         let err = backend.create_review(&pr, request).unwrap_err();
         match err {
@@ -2011,6 +2026,7 @@ mod tests {
             commit_id: "headsha1",
             body: "overall draft",
             comments: &[inline],
+            replies: &[],
         };
         let response = backend.create_review(&pr, request).unwrap();
         assert_eq!(response.state, "PENDING");
@@ -2092,6 +2108,7 @@ mod tests {
             commit_id: "headsha1",
             body: "overall draft",
             comments: &[inline],
+            replies: &[],
         };
         backend.create_review(&pr, request).unwrap();
 
@@ -2134,6 +2151,7 @@ mod tests {
             commit_id: "headsha1",
             body: "overall comment",
             comments: &[inline],
+            replies: &[],
         };
         let response = backend.create_review(&pr, request).unwrap();
         assert_eq!(response.state, "COMMENTED");

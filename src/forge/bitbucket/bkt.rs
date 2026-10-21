@@ -524,6 +524,11 @@ where
         pr: &PullRequestDetails,
         request: CreateReviewRequest<'_>,
     ) -> Result<GhCreateReviewResponse> {
+        if !request.replies.is_empty() {
+            return Err(TuicrError::UnsupportedOperation(
+                "Bitbucket: replies to threads are not supported yet".to_string(),
+            ));
+        }
         // Bitbucket has no pending-review primitive reachable through `bkt`,
         // and Cloud's request-changes endpoint is not yet wired up here.
         // Reject up front rather than silently downgrading to a plain comment.
@@ -576,6 +581,7 @@ where
 
         // Synthesized: Bitbucket returns no review object to report.
         Ok(GhCreateReviewResponse {
+            node_id: None,
             id: first_comment_id.unwrap_or(0),
             html_url: pr.url.clone(),
             state: if approved { "APPROVED" } else { "COMMENTED" }.to_string(),
@@ -1328,6 +1334,33 @@ mod tests {
     // ---- review submission ----------------------------------------------
 
     #[test]
+    fn should_reject_replies_without_calling_the_forge() {
+        // given
+        let backend = backend(vec![]);
+        let replies = vec![crate::forge::submit::ReplyComment {
+            thread_id: "1".to_string(),
+            root_comment_id: None,
+            body: "hi".to_string(),
+            comment_id: "c".to_string(),
+            path: None,
+            line: None,
+        }];
+        let request = CreateReviewRequest {
+            event: SubmitEvent::Comment,
+            commit_id: &"a".repeat(40),
+            body: "",
+            comments: &[],
+            replies: &replies,
+        };
+        // when
+        let err = backend.create_review(&details(), request).unwrap_err();
+        // then
+        assert!(matches!(err, TuicrError::UnsupportedOperation(_)));
+        assert!(backend.runner.calls.borrow().is_empty());
+        assert!(!backend.supports_thread_replies());
+    }
+
+    #[test]
     fn should_post_body_then_inline_comments_on_submit() {
         // given
         let backend = backend(vec![r#"{"id":111}"#, r#"{"id":222}"#]);
@@ -1337,6 +1370,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "overall looks fine",
             comments: &comments,
+            replies: &[],
         };
         // when
         let response = backend.create_review(&details(), request).unwrap();
@@ -1365,6 +1399,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "",
             comments: &comments,
+            replies: &[],
         };
         // when
         backend.create_review(&details(), request).unwrap();
@@ -1382,6 +1417,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "",
             comments: &comments,
+            replies: &[],
         };
         // when
         backend.create_review(&details(), request).unwrap();
@@ -1402,6 +1438,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "",
             comments: &comments,
+            replies: &[],
         };
         // when
         backend.create_review(&details(), request).unwrap();
@@ -1422,6 +1459,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "",
             comments: &comments,
+            replies: &[],
         };
         // when
         backend.create_review(&details(), request).unwrap();
@@ -1441,6 +1479,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "",
             comments: &comments,
+            replies: &[],
         };
         // when
         let response = backend.create_review(&details(), request).unwrap();
@@ -1472,6 +1511,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "hello",
             comments: &[],
+            replies: &[],
         };
         // when
         let response = backend.create_review(&details(), request).unwrap();
@@ -1493,6 +1533,7 @@ mod tests {
                 commit_id: &"a".repeat(40),
                 body: "text",
                 comments: &[],
+                replies: &[],
             };
             // when
             let err = backend.create_review(&details(), request).unwrap_err();
@@ -1539,6 +1580,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "text",
             comments: &[],
+            replies: &[],
         };
         // when
         let err = backend.create_review(&details(), request).unwrap_err();
@@ -1570,6 +1612,7 @@ mod tests {
             commit_id: &"a".repeat(40),
             body: "text",
             comments: &[],
+            replies: &[],
         };
         // when
         let err = backend.create_review(&details(), request).unwrap_err();

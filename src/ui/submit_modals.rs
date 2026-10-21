@@ -166,6 +166,9 @@ pub fn render_submit_confirm(frame: &mut Frame, app: &App) {
         )));
     }
     lines.push(Line::from(format!("Inline: {n}", n = state.mappable.len())));
+    if !state.replies.is_empty() {
+        lines.push(Line::from(format!("Replies: {n}", n = state.replies.len())));
+    }
     lines.push(Line::from(format!("Moved to summary: {moved_count}")));
     lines.push(Line::from(format!("Omitted: {omit_count}")));
     lines.push(Line::from(format!("Body: {body_summary}")));
@@ -173,6 +176,27 @@ pub fn render_submit_confirm(frame: &mut Frame, app: &App) {
         "Head: {sha}",
         sha = short_sha(&state.commit_id)
     )));
+
+    // A GitHub reply does not reopen a resolved thread; say so before the user
+    // expects the thread to come back.
+    let resolved_replies = state
+        .replies
+        .iter()
+        .filter(|reply| {
+            app.forge_review_threads
+                .iter()
+                .any(|t| t.id == reply.thread_id && t.is_resolved)
+        })
+        .count();
+    if resolved_replies > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{resolved_replies} repl{y} to resolved threads (they stay resolved)",
+                y = if resolved_replies == 1 { "y" } else { "ies" }
+            ),
+            Style::default().fg(theme.pending),
+        )));
+    }
 
     let stale = app.submit_head_is_stale();
     if stale {
@@ -226,7 +250,14 @@ fn describe_row(app: &App, item: &UnmappableItem) -> String {
     } else {
         format!("[{label}] ")
     };
-    let path = item.file.display();
+    let path = match item.comment.reply_to.as_deref() {
+        Some(target) => match (&target.path, target.line) {
+            (Some(path), Some(line)) => format!("reply on {path}:{line}"),
+            (Some(path), None) => format!("reply on {path}"),
+            _ => "reply".to_string(),
+        },
+        None => item.file.display().to_string(),
+    };
     let preview: String = item.comment.content.chars().take(40).collect();
     let ellipsis = if item.comment.content.chars().count() > 40 {
         "…"
@@ -495,6 +526,7 @@ mod tests {
         use crate::forge::submit::UnmappableReason;
         let mut app = make_pr_app();
         app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
             event: SubmitEvent::Comment,
             mappable: Vec::new(),
             unmappable: vec![
@@ -541,6 +573,7 @@ mod tests {
             color: None,
         }];
         app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
             event: SubmitEvent::Comment,
             mappable: Vec::new(),
             unmappable: vec![
@@ -576,6 +609,7 @@ mod tests {
         use crate::forge::submit::UnmappableReason;
         let mut app = make_pr_app();
         app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
             event: SubmitEvent::Comment,
             mappable: Vec::new(),
             unmappable: vec![unmappable_item(
@@ -598,6 +632,7 @@ mod tests {
     fn confirm_renders_event_and_counts_for_comment_submission() {
         let mut app = make_pr_app();
         app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
             event: SubmitEvent::Comment,
             mappable: vec![inline(11), inline(12)],
             unmappable: Vec::new(),
@@ -618,11 +653,138 @@ mod tests {
         assert!(!text.contains("Warning: this review targets"));
     }
 
+    fn reply_comment(thread_id: &str) -> crate::forge::submit::ReplyComment {
+        crate::forge::submit::ReplyComment {
+            thread_id: thread_id.to_string(),
+            root_comment_id: None,
+            body: "ok".to_string(),
+            comment_id: format!("cid-{thread_id}"),
+            path: Some("src/lib.rs".to_string()),
+            line: Some(11),
+        }
+    }
+
+    fn resolved_thread(id: &str) -> crate::forge::remote_comments::RemoteReviewThread {
+        crate::forge::remote_comments::RemoteReviewThread {
+            id: id.to_string(),
+            path: "src/lib.rs".to_string(),
+            line: Some(11),
+            side: crate::forge::remote_comments::RemoteCommentSide::Right,
+            is_resolved: true,
+            is_outdated: false,
+            comments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn confirm_shows_reply_count() {
+        let mut app = make_pr_app();
+        app.submit_state = Some(SubmitState {
+            replies: vec![reply_comment("PRRT_1"), reply_comment("PRRT_2")],
+            event: SubmitEvent::Comment,
+            mappable: vec![inline(11)],
+            unmappable: Vec::new(),
+            resolver_choices: Vec::new(),
+            resolver_cursor: 0,
+            commit_id: "abcdef0123".to_string(),
+            skip_confirm: false,
+        });
+        let text = buffer_text(&draw_confirm(&app));
+        assert!(text.contains("Inline: 1"), "{text}");
+        assert!(text.contains("Replies: 2"), "{text}");
+        assert!(!text.contains("resolved threads"), "{text}");
+    }
+
+    #[test]
+    fn confirm_warns_about_replies_to_resolved_threads() {
+        let mut app = make_pr_app();
+        app.forge_review_threads = vec![resolved_thread("PRRT_1")];
+        app.submit_state = Some(SubmitState {
+            replies: vec![reply_comment("PRRT_1"), reply_comment("PRRT_2")],
+            event: SubmitEvent::Comment,
+            mappable: Vec::new(),
+            unmappable: Vec::new(),
+            resolver_choices: Vec::new(),
+            resolver_cursor: 0,
+            commit_id: "abcdef0123".to_string(),
+            skip_confirm: false,
+        });
+        let text = buffer_text(&draw_confirm(&app));
+        assert!(
+            text.contains("1 reply to resolved threads (they stay resolved)"),
+            "{text}"
+        );
+        assert!(text.contains("[y]"), "{text}");
+    }
+
+    #[test]
+    fn confirm_keeps_prompt_visible_in_the_case_with_the_most_rows() {
+        // given replies to resolved threads AND a stale head: the tallest
+        // confirm modal. 70% of a 30-row frame must still show the prompt.
+        let mut app = make_pr_app();
+        app.current_pr_head = Some("ffff5678".to_string());
+        app.forge_review_threads = vec![resolved_thread("PRRT_1")];
+        app.submit_state = Some(SubmitState {
+            replies: vec![reply_comment("PRRT_1")],
+            event: SubmitEvent::Comment,
+            mappable: vec![inline(11)],
+            unmappable: Vec::new(),
+            resolver_choices: Vec::new(),
+            resolver_cursor: 0,
+            commit_id: "abcdef0123".to_string(),
+            skip_confirm: false,
+        });
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_submit_confirm(frame, &app))
+            .expect("draw");
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("Replies: 1"), "{text}");
+        assert!(text.contains("1 reply to resolved threads"), "{text}");
+        assert!(text.contains("Warning: this review targets"), "{text}");
+        assert!(text.contains("[y]"), "{text}");
+        assert!(text.contains("[r]"), "{text}");
+    }
+
+    #[test]
+    fn resolver_row_describes_reply_with_thread_anchor_and_reason() {
+        use crate::forge::submit::UnmappableReason;
+        let mut app = make_pr_app();
+        let comment = Comment::new("thanks".to_string(), CommentType::from_id("note"), None)
+            .with_reply_to(crate::model::comment::ReplyTarget {
+                thread_id: "PRRT_gone".to_string(),
+                root_comment_id: None,
+                path: Some("src/lib.rs".to_string()),
+                line: Some(11),
+                side: None,
+                root_author: None,
+            });
+        app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
+            event: SubmitEvent::Comment,
+            mappable: Vec::new(),
+            unmappable: vec![UnmappableItem {
+                comment,
+                file: PathBuf::from("src/lib.rs"),
+                reason: UnmappableReason::ReplyThreadMissing,
+            }],
+            resolver_choices: vec![ResolverAction::MoveToSummary],
+            resolver_cursor: 0,
+            commit_id: "abcdef0123".to_string(),
+            skip_confirm: false,
+        });
+        let text = buffer_text(&draw_resolver(&app));
+        assert!(text.contains("reply on src/lib.rs:11"), "{text}");
+        assert!(text.contains("thread no longer"), "{text}");
+    }
+
     #[test]
     fn confirm_shows_stale_head_warning_with_reload_option() {
         let mut app = make_pr_app();
         app.current_pr_head = Some("ffff5678".to_string());
         app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
             event: SubmitEvent::RequestChanges,
             mappable: vec![inline(11)],
             unmappable: Vec::new(),
@@ -643,6 +805,7 @@ mod tests {
     fn confirm_shows_pending_review_title_and_no_event_line_for_draft() {
         let mut app = make_pr_app();
         app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
             event: SubmitEvent::Draft,
             mappable: vec![inline(11)],
             unmappable: Vec::new(),
@@ -664,6 +827,7 @@ mod tests {
     fn confirm_uses_gitlab_label_for_gitlab_draft() {
         let mut app = make_pr_app_for(ForgeRepository::gitlab("gitlab.com", "owner", "repo"));
         app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
             event: SubmitEvent::Draft,
             mappable: vec![inline(11)],
             unmappable: Vec::new(),
@@ -687,6 +851,7 @@ mod tests {
         use crate::forge::submit::UnmappableReason;
         let mut app = make_pr_app();
         app.submit_state = Some(SubmitState {
+            replies: Vec::new(),
             event: SubmitEvent::Comment,
             mappable: vec![inline(11)],
             unmappable: vec![

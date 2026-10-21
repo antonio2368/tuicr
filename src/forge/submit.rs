@@ -166,6 +166,35 @@ pub struct InlineComment {
     pub comment_id: String,
 }
 
+/// A reply draft ready to post to an existing remote thread. Unlike
+/// [`InlineComment`] it has no diff anchor: the forge locates it by thread id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyComment {
+    /// Forge thread id (GitHub `PRRT_...`).
+    pub thread_id: String,
+    /// Forge id of the thread's root comment, for forges that reply to a
+    /// comment instead of a thread.
+    pub root_comment_id: Option<String>,
+    /// Body with the `[TYPE]` prefix already applied.
+    pub body: String,
+    /// Source `Comment.id`. INTERNAL — never serialized into a request.
+    pub comment_id: String,
+    /// Thread anchor, for error messages only (`path:line`).
+    pub path: Option<String>,
+    pub line: Option<u32>,
+}
+
+impl ReplyComment {
+    /// `path:line` (or `path`, or the thread id) for user-facing errors.
+    pub fn location_label(&self) -> String {
+        match (&self.path, self.line) {
+            (Some(path), Some(line)) => format!("{path}:{line}"),
+            (Some(path), None) => path.clone(),
+            _ => self.thread_id.clone(),
+        }
+    }
+}
+
 /// Why the mapper could not produce an inline comment for a given local
 /// `Comment`. Used by the resolver UI to explain the choice to the user and
 /// to seed the "Unplaced comments" summary section.
@@ -186,6 +215,11 @@ pub enum UnmappableReason {
     /// for line comments authored through tuicr today, but we keep the
     /// variant so the resolver can surface a clear message if it ever does.
     LineNotInDiff,
+    /// A reply draft whose thread is not in the current fetch (deleted, or
+    /// the PR was force-pushed and the thread dropped).
+    ReplyThreadMissing,
+    /// A reply draft on a forge that cannot reply to threads yet.
+    RepliesUnsupported,
 }
 
 impl UnmappableReason {
@@ -196,6 +230,8 @@ impl UnmappableReason {
             UnmappableReason::BinaryFile => "binary file",
             UnmappableReason::TooLargeFile => "file too large",
             UnmappableReason::LineNotInDiff => "line not in current diff",
+            UnmappableReason::ReplyThreadMissing => "thread no longer exists",
+            UnmappableReason::RepliesUnsupported => "replies are not supported on this forge",
         }
     }
 }
@@ -229,6 +265,22 @@ fn build_inline_body(comment: &Comment, file_level: bool, ctx: SubmitContext<'_>
         format!("{type_tag}File-level: ")
     } else {
         type_tag
+    };
+    prefix_comment_body(&prefix, &comment.content)
+}
+
+/// Compute the body of a reply draft. Same `[TYPE]` prefix as an inline
+/// comment, resolved through [`SubmitContext::type_label`] (gotcha 17), but
+/// there is no `File-level:` marker: the thread already has its place.
+pub fn build_reply_body(comment: &Comment, ctx: SubmitContext<'_>) -> String {
+    if !ctx.forge.comment_type_prefix {
+        return comment.content.clone();
+    }
+    let label = ctx.type_label(&comment.comment_type);
+    let prefix = if label.is_empty() {
+        String::new()
+    } else {
+        format!("[{label}] ")
     };
     prefix_comment_body(&prefix, &comment.content)
 }
@@ -541,6 +593,8 @@ fn range_endpoints_present(file: &DiffFile, range: LineRange, side: LineSide) ->
 pub struct PreflightResult {
     pub event: SubmitEvent,
     pub mappable: Vec<InlineComment>,
+    /// Reply drafts to existing remote threads.
+    pub replies: Vec<ReplyComment>,
     pub unmappable: Vec<UnmappableItem>,
     /// Originally-reviewed PR head SHA for the comments — `commit_id` in the
     /// GitHub payload. The caller captures this from `pr_session_key.head_sha`
@@ -613,8 +667,23 @@ pub fn build_review_body(
             } else {
                 String::new()
             };
-            let path = item.file.display();
-            let item_prefix = format!("- {prefix}{path}:");
+            let item_prefix = match item.comment.reply_to.as_deref() {
+                // A reply has no anchor of its own; say which thread it was for.
+                Some(target) => {
+                    let who = target
+                        .root_author
+                        .as_deref()
+                        .map(|a| format!(" @{a}"))
+                        .unwrap_or_else(|| " thread".to_string());
+                    let place = match (&target.path, target.line) {
+                        (Some(path), Some(line)) => format!(" on `{path}:{line}`"),
+                        (Some(path), None) => format!(" on `{path}`"),
+                        _ => String::new(),
+                    };
+                    format!("- {prefix}reply to{who}{place}:")
+                }
+                None => format!("- {prefix}{}:", item.file.display()),
+            };
             if starts_fenced_code_block(&item.comment.content) {
                 block.push_str(&item_prefix);
                 block.push('\n');
@@ -1217,6 +1286,91 @@ mod tests {
         );
         assert!(body.contains("## Unplaced comments"));
         assert!(body.contains("- [ISSUE] src/lib.rs: kaboom"));
+    }
+
+    fn reply_draft(body: &str, comment_type: CommentType) -> Comment {
+        use crate::model::comment::ReplyTarget;
+        Comment::new(body.to_string(), comment_type, None).with_reply_to(ReplyTarget {
+            thread_id: "PRRT_1".to_string(),
+            root_comment_id: None,
+            path: Some("src/lib.rs".to_string()),
+            line: Some(11),
+            side: None,
+            root_author: Some("alice".to_string()),
+        })
+    }
+
+    #[test]
+    fn should_prefix_reply_body_with_type_label_and_no_file_level_marker() {
+        // given
+        let comment = reply_draft("agreed", CommentType::from_id("issue"));
+        // when
+        let body = build_reply_body(&comment, ctx_of(&default_config(), &test_comment_types()));
+        // then
+        assert_eq!(body, "[ISSUE] agreed");
+    }
+
+    #[test]
+    fn should_not_prefix_reply_body_when_disabled_or_untyped() {
+        // given
+        let cfg = ForgeConfig {
+            comment_type_prefix: false,
+        };
+        let typed = reply_draft("agreed", CommentType::from_id("issue"));
+        let untyped = reply_draft("agreed", CommentType::None);
+        // when / then
+        assert_eq!(
+            build_reply_body(&typed, ctx_of(&cfg, &test_comment_types())),
+            "agreed"
+        );
+        assert_eq!(
+            build_reply_body(&untyped, ctx_of(&default_config(), &test_comment_types())),
+            "agreed"
+        );
+    }
+
+    #[test]
+    fn should_keep_suggestion_fence_on_its_own_line_in_reply_body() {
+        // given
+        let comment = reply_draft("```suggestion\nx\n```", CommentType::from_id("issue"));
+        // when
+        let body = build_reply_body(&comment, ctx_of(&default_config(), &test_comment_types()));
+        // then
+        assert!(body.starts_with("[ISSUE] \n```suggestion"), "{body}");
+    }
+
+    #[test]
+    fn should_render_moved_reply_with_author_and_thread_anchor() {
+        // given
+        let summary = vec![MovedToSummaryItem {
+            comment: reply_draft("good point", CommentType::from_id("note")),
+            file: PathBuf::from("src/lib.rs"),
+        }];
+        // when
+        let body = build_review_body(
+            &[],
+            &summary,
+            ctx_of(&default_config(), &test_comment_types()),
+        );
+        // then
+        assert!(body.contains("## Unplaced comments"));
+        assert!(
+            body.contains("- [NOTE] reply to @alice on `src/lib.rs:11`: good point"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn should_label_reply_unmappable_reasons() {
+        // given / when / then
+        assert_eq!(
+            UnmappableReason::ReplyThreadMissing.human_label(),
+            "thread no longer exists"
+        );
+        assert_eq!(
+            UnmappableReason::RepliesUnsupported.human_label(),
+            "replies are not supported on this forge"
+        );
     }
 
     #[test]

@@ -733,6 +733,9 @@ pub struct SubmitState {
     pub event: crate::forge::submit::SubmitEvent,
     /// Comments that mapped cleanly to inline GitHub review comments.
     pub mappable: Vec<crate::forge::submit::InlineComment>,
+    /// Reply drafts to existing remote threads (sent as thread replies, not
+    /// as new inline comments).
+    pub replies: Vec<crate::forge::submit::ReplyComment>,
     /// Comments that did not map, paired with the resolver action the user
     /// has chosen for each (defaults to `MoveToSummary` per spec).
     pub unmappable: Vec<crate::forge::submit::UnmappableItem>,
@@ -939,6 +942,9 @@ pub struct SubmitInFlightState {
     /// The mappable inline comments that were sent in the payload. Each
     /// carries the source `Comment.id` so we can locate it post-success.
     pub mappable: Vec<crate::forge::submit::InlineComment>,
+    /// The reply drafts that were sent. Each carries the source
+    /// `Comment.id`, located in `session.reply_comments` after success.
+    pub replies: Vec<crate::forge::submit::ReplyComment>,
     /// Source `Comment.id`s of unmappable items the user chose to move into
     /// the review body's "Unplaced comments" section.
     pub summary_comment_ids: Vec<String>,
@@ -1267,6 +1273,10 @@ pub struct App {
     /// hint and skips re-fetch if `:e` is hit again before the first
     /// fetch lands.
     pub forge_review_threads_loading: bool,
+    /// True when the last remote-thread fetch for this PR failed. Submit
+    /// refuses reply drafts then, because the missing cache would make every
+    /// reply look like it targets a deleted thread.
+    pub forge_review_threads_failed: bool,
     /// Background-thread channel that delivers remote-thread fetch results.
     /// `Receiver` is only present while a fetch is in flight.
     pub pr_threads_rx: Option<std::sync::mpsc::Receiver<PrThreadsEvent>>,

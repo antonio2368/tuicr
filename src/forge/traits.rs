@@ -435,6 +435,10 @@ pub struct GhCreateReviewResponse {
     /// Review state as reported by GitHub (`PENDING`, `COMMENTED`,
     /// `APPROVED`, `CHANGES_REQUESTED`). Kept for debugging/logging.
     pub state: String,
+    /// GraphQL node id of the review (`PRR_...`). Needed to attach thread
+    /// replies to a pending review. Absent in older fixtures and on forges
+    /// that have no node ids.
+    pub node_id: Option<String>,
 }
 
 /// Request to create a review against a PR. The payload is the forge-agnostic
@@ -446,6 +450,9 @@ pub struct CreateReviewRequest<'a> {
     pub commit_id: &'a str,
     pub body: &'a str,
     pub comments: &'a [crate::forge::submit::InlineComment],
+    /// Replies to existing remote threads. Backends without reply support
+    /// must fail with `UnsupportedOperation` when this is not empty.
+    pub replies: &'a [crate::forge::submit::ReplyComment],
 }
 
 /// A single commit on a pull request, as returned by the forge.
@@ -634,6 +641,12 @@ pub trait ForgeBackend {
     /// Backends must return `false` unless `file_line_count` avoids a remote
     /// fallback when a local blob is unavailable.
     fn supports_local_eof_gaps(&self) -> bool {
+        false
+    }
+
+    /// Whether `create_review` can post `CreateReviewRequest::replies`.
+    /// Backends must return `false` unless they implement thread replies.
+    fn supports_thread_replies(&self) -> bool {
         false
     }
 

@@ -23,8 +23,8 @@ impl App {
         skip_confirm: bool,
     ) {
         use crate::forge::submit::{
-            CommentAnchor, InlineComment, ResolverAction, SubmitContext, UnmappableItem,
-            map_comment,
+            CommentAnchor, InlineComment, ReplyComment, ResolverAction, SubmitContext,
+            UnmappableItem, UnmappableReason, build_reply_body, map_comment,
         };
 
         let DiffSource::PullRequest(pr) = &self.diff_source else {
@@ -65,6 +65,7 @@ impl App {
         let submit_ctx = SubmitContext::new(&self.forge_config, &self.comment_types);
 
         let mut mappable: Vec<InlineComment> = Vec::new();
+        let mut replies: Vec<ReplyComment> = Vec::new();
         let mut unmappable: Vec<UnmappableItem> = Vec::new();
         let mut total_local_drafts = 0_usize;
 
@@ -111,6 +112,65 @@ impl App {
             }
         }
 
+        // Reply drafts are PR-scoped, so the commit-selection filter
+        // (`comment_visible`) does not apply to them.
+        let replies_supported = self
+            .forge_backend
+            .as_deref()
+            .is_some_and(|backend| backend.supports_thread_replies());
+        let pending_replies: Vec<&Comment> = self
+            .session
+            .reply_comments
+            .iter()
+            .filter(|c| !c.is_locked() && c.reply_to.is_some())
+            .collect();
+        // Without a trustworthy thread cache every reply would look orphaned,
+        // and the resolver would let the user omit or relocate real replies.
+        if replies_supported
+            && !pending_replies.is_empty()
+            && (self.forge_review_threads_loading || self.forge_review_threads_failed)
+        {
+            self.set_warning("remote threads not loaded; wait or :e");
+            return;
+        }
+        for comment in pending_replies {
+            let Some(target) = comment.reply_to.as_deref() else {
+                continue;
+            };
+            total_local_drafts += 1;
+            let file = target
+                .path
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let reason = if !replies_supported {
+                Some(UnmappableReason::RepliesUnsupported)
+            } else if !self
+                .forge_review_threads
+                .iter()
+                .any(|t| t.id == target.thread_id)
+            {
+                Some(UnmappableReason::ReplyThreadMissing)
+            } else {
+                None
+            };
+            match reason {
+                Some(reason) => unmappable.push(UnmappableItem {
+                    comment: comment.clone(),
+                    file,
+                    reason,
+                }),
+                None => replies.push(ReplyComment {
+                    thread_id: target.thread_id.clone(),
+                    root_comment_id: target.root_comment_id.clone(),
+                    body: build_reply_body(comment, submit_ctx),
+                    comment_id: comment.id.clone(),
+                    path: target.path.clone(),
+                    line: target.line,
+                }),
+            }
+        }
+
         // Approve is the one event that's meaningful with no comments — a
         // bare "LGTM" approval. Every other event needs at least one local
         // draft comment or a review-level comment, otherwise there's
@@ -126,6 +186,7 @@ impl App {
         self.submit_state = Some(SubmitState {
             event,
             mappable,
+            replies,
             unmappable,
             resolver_choices,
             resolver_cursor: 0,
@@ -329,6 +390,7 @@ impl App {
         let in_flight = SubmitInFlightState {
             event: state.event,
             mappable: state.mappable.clone(),
+            replies: state.replies.clone(),
             summary_comment_ids,
             review_comment_ids,
             moved_to_summary_count: summary_items.len(),
@@ -353,6 +415,7 @@ impl App {
         let head_sha = in_flight.head_sha_snapshot.clone();
         let event = in_flight.event;
         let mappable = in_flight.mappable.clone();
+        let replies = in_flight.replies.clone();
         let commit_id = state.commit_id.clone();
         let show_pr_checks = self.show_pr_checks;
         let show_pr_comments = self.show_pr_comments;
@@ -380,6 +443,7 @@ impl App {
                             commit_id: &commit_id,
                             body: &body,
                             comments: &mappable,
+                            replies: &replies,
                         },
                     )
                     .map_err(|e| e.to_string()),
@@ -474,7 +538,15 @@ impl App {
         // Post-submit save — captures the lifecycle transitions.
         let _ = self.save_current_session_merging_external();
 
-        let inline_count = in_flight.mappable.len();
+        let inline_count = if in_flight.replies.is_empty() {
+            format!("{} inline", in_flight.mappable.len())
+        } else {
+            format!(
+                "{} inline, {} replies",
+                in_flight.mappable.len(),
+                in_flight.replies.len()
+            )
+        };
         let summary_count = in_flight.moved_to_summary_count;
         let forge_name = self.forge_display_name();
         let message = match in_flight.event {
@@ -485,18 +557,18 @@ impl App {
                 };
                 if pr_url.is_empty() {
                     format!(
-                        "Pushed pending {forge_name} review #{}: {} inline, {} moved to summary",
+                        "Pushed pending {forge_name} review #{}: {}, {} moved to summary",
                         response.id, inline_count, summary_count,
                     )
                 } else {
                     format!(
-                        "Pushed pending {forge_name} review #{}: {} inline, {} moved to summary — Finish it in {forge_name}: {}",
+                        "Pushed pending {forge_name} review #{}: {}, {} moved to summary — Finish it in {forge_name}: {}",
                         response.id, inline_count, summary_count, pr_url,
                     )
                 }
             }
             _ => format!(
-                "Submitted {forge_name} review #{}: {} inline, {} moved to summary",
+                "Submitted {forge_name} review #{}: {}, {} moved to summary",
                 response.id, inline_count, summary_count,
             ),
         };
@@ -532,6 +604,7 @@ impl App {
             .mappable
             .iter()
             .map(|c| c.comment_id.as_str())
+            .chain(in_flight.replies.iter().map(|r| r.comment_id.as_str()))
             .chain(in_flight.summary_comment_ids.iter().map(String::as_str))
             .chain(in_flight.review_comment_ids.iter().map(String::as_str))
             .collect();
@@ -540,6 +613,12 @@ impl App {
         }
 
         for comment in self.session.review_comments.iter_mut() {
+            if target_ids.contains(comment.id.as_str()) {
+                comment.lifecycle_state = new_state;
+                comment.remote_review_id = Some(review_id.clone());
+            }
+        }
+        for comment in self.session.reply_comments.iter_mut() {
             if target_ids.contains(comment.id.as_str()) {
                 comment.lifecycle_state = new_state;
                 comment.remote_review_id = Some(review_id.clone());

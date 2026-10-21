@@ -559,6 +559,7 @@ impl App {
             forge_review_threads: Vec::new(),
             forge_review_summaries: Vec::new(),
             forge_review_threads_loading: false,
+            forge_review_threads_failed: false,
             pr_threads_rx: None,
             forge_config: crate::config::ForgeConfig::default(),
             username: crate::model::comment::DEFAULT_AUTHOR.to_string(),

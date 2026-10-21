@@ -637,6 +637,7 @@ fn make_in_flight(
         mappable,
         summary_comment_ids: Vec::new(),
         review_comment_ids: Vec::new(),
+        replies: Vec::new(),
         moved_to_summary_count,
         head_sha_snapshot: head_sha.to_string(),
         repository: ForgeRepository::github("github.com", "agavra", "tuicr"),
@@ -651,6 +652,7 @@ fn make_response(
     state: &str,
 ) -> crate::forge::traits::GhCreateReviewResponse {
     crate::forge::traits::GhCreateReviewResponse {
+        node_id: None,
         id,
         html_url: html_url.to_string(),
         state: state.to_string(),
@@ -1472,4 +1474,283 @@ fn should_yank_top_level_pr_comment() {
         app.remote_comment_content_at_cursor(),
         Some("Top-level PR comment".to_string())
     );
+}
+
+// ---- reply drafts to remote threads ----
+
+/// Backend stub whose only job is to answer `supports_thread_replies`.
+struct ReplyCapableBackend {
+    supports_replies: bool,
+}
+
+impl crate::forge::traits::ForgeBackend for ReplyCapableBackend {
+    fn list_pull_requests(
+        &self,
+        _query: crate::forge::traits::PullRequestListQuery,
+    ) -> Result<crate::forge::traits::PagedPullRequests> {
+        unimplemented!("not used in this test")
+    }
+    fn get_pull_request(
+        &self,
+        _target: crate::forge::traits::PullRequestTarget,
+    ) -> Result<PullRequestDetails> {
+        unimplemented!("not used in this test")
+    }
+    fn get_pull_request_diff(
+        &self,
+        _pr: &PullRequestDetails,
+    ) -> Result<Vec<crate::model::FilePatch>> {
+        unimplemented!("not used in this test")
+    }
+    fn fetch_file_lines(
+        &self,
+        _request: crate::forge::traits::ForgeFileLinesRequest,
+    ) -> Result<Vec<DiffLine>> {
+        Ok(Vec::new())
+    }
+    fn list_review_threads(
+        &self,
+        _pr: &PullRequestDetails,
+    ) -> Result<Vec<crate::forge::remote_comments::RemoteReviewThread>> {
+        Ok(Vec::new())
+    }
+    fn list_pull_request_commits(
+        &self,
+        _pr: &PullRequestDetails,
+    ) -> Result<Vec<crate::forge::traits::PullRequestCommit>> {
+        Ok(Vec::new())
+    }
+    fn get_pull_request_commit_range_diff(
+        &self,
+        _pr: &PullRequestDetails,
+        _start_sha: &str,
+        _end_sha: &str,
+    ) -> Result<Vec<crate::model::FilePatch>> {
+        Ok(Vec::new())
+    }
+    fn supports_thread_replies(&self) -> bool {
+        self.supports_replies
+    }
+    fn create_review(
+        &self,
+        _pr: &PullRequestDetails,
+        _request: crate::forge::traits::CreateReviewRequest<'_>,
+    ) -> Result<crate::forge::traits::GhCreateReviewResponse> {
+        unimplemented!("not used in this test")
+    }
+}
+
+fn remote_thread(id: &str, resolved: bool) -> crate::forge::remote_comments::RemoteReviewThread {
+    crate::forge::remote_comments::RemoteReviewThread {
+        id: id.to_string(),
+        path: "src/lib.rs".to_string(),
+        line: Some(11),
+        side: crate::forge::remote_comments::RemoteCommentSide::Right,
+        is_resolved: resolved,
+        is_outdated: false,
+        comments: Vec::new(),
+    }
+}
+
+fn reply_draft(thread_id: &str, body: &str) -> Comment {
+    Comment::new(body.to_string(), CommentType::from_id("issue"), None).with_reply_to(
+        crate::model::comment::ReplyTarget {
+            thread_id: thread_id.to_string(),
+            root_comment_id: Some("PRRC_root".to_string()),
+            path: Some("src/lib.rs".to_string()),
+            line: Some(11),
+            side: None,
+            root_author: Some("alice".to_string()),
+        },
+    )
+}
+
+/// PR app with a reply-capable backend and one loaded thread `PRRT_1`.
+fn make_reply_app(supports_replies: bool) -> App {
+    let mut app = make_pr_app_with_single_modified_file("src/lib.rs");
+    app.forge_backend = Some(Box::new(ReplyCapableBackend { supports_replies }));
+    app.forge_review_threads = vec![remote_thread("PRRT_1", false)];
+    app
+}
+
+#[test]
+fn should_include_reply_drafts_in_submit_state() {
+    // given a reply draft to a loaded thread, and no other comments
+    let mut app = make_reply_app(true);
+    let draft = reply_draft("PRRT_1", "agreed");
+    let draft_id = draft.id.clone();
+    app.session.reply_comments.push(draft);
+    // when
+    app.start_submit(SubmitEvent::Comment);
+    // then the reply is sent as a thread reply, with the `[TYPE]` prefix
+    let state = app.submit_state.as_ref().expect("submit state");
+    assert!(state.mappable.is_empty());
+    assert!(state.unmappable.is_empty());
+    assert_eq!(state.replies.len(), 1);
+    assert_eq!(state.replies[0].thread_id, "PRRT_1");
+    assert_eq!(
+        state.replies[0].root_comment_id.as_deref(),
+        Some("PRRC_root")
+    );
+    assert_eq!(state.replies[0].body, "[ISSUE] agreed");
+    assert_eq!(state.replies[0].comment_id, draft_id);
+    assert_eq!(app.input_mode, InputMode::SubmitConfirm);
+}
+
+#[test]
+fn should_route_reply_to_missing_thread_to_resolver() {
+    // given a reply to a thread that is not in the fetch
+    let mut app = make_reply_app(true);
+    app.session
+        .reply_comments
+        .push(reply_draft("PRRT_gone", "hello"));
+    // when
+    app.start_submit(SubmitEvent::Comment);
+    // then
+    let state = app.submit_state.as_ref().expect("submit state");
+    assert!(state.replies.is_empty());
+    assert_eq!(state.unmappable.len(), 1);
+    assert_eq!(
+        state.unmappable[0].reason,
+        UnmappableReason::ReplyThreadMissing
+    );
+    assert_eq!(app.input_mode, InputMode::SubmitResolver);
+}
+
+#[test]
+fn should_route_reply_to_resolver_when_forge_does_not_support_replies() {
+    // given
+    let mut app = make_reply_app(false);
+    app.session
+        .reply_comments
+        .push(reply_draft("PRRT_1", "hello"));
+    // when
+    app.start_submit(SubmitEvent::Comment);
+    // then
+    let state = app.submit_state.as_ref().expect("submit state");
+    assert!(state.replies.is_empty());
+    assert_eq!(
+        state.unmappable[0].reason,
+        UnmappableReason::RepliesUnsupported
+    );
+    assert_eq!(app.input_mode, InputMode::SubmitResolver);
+}
+
+#[test]
+fn should_refuse_submit_with_replies_while_threads_loading() {
+    // given a reply draft while the thread fetch is in flight
+    let mut app = make_reply_app(true);
+    app.session
+        .reply_comments
+        .push(reply_draft("PRRT_1", "hello"));
+    app.forge_review_threads_loading = true;
+    // when
+    app.start_submit(SubmitEvent::Comment);
+    // then nothing opens, and the user is told why
+    assert!(app.submit_state.is_none());
+    assert_eq!(app.input_mode, InputMode::Normal);
+    let msg = app.message.as_ref().expect("warning");
+    assert!(msg.content.contains("remote threads not loaded"));
+}
+
+#[test]
+fn should_refuse_submit_with_replies_after_thread_fetch_failed() {
+    // given a failed thread fetch
+    let mut app = make_reply_app(true);
+    app.session
+        .reply_comments
+        .push(reply_draft("PRRT_1", "hello"));
+    deliver_matching_pr_threads_event(&mut app, Err("offline".to_string()), Ok(Vec::new()));
+    app.poll_pr_threads_events();
+    // when
+    app.start_submit(SubmitEvent::Comment);
+    // then
+    assert!(app.submit_state.is_none());
+    assert!(
+        app.message
+            .as_ref()
+            .is_some_and(|m| m.content.contains("remote threads not loaded"))
+    );
+}
+
+#[test]
+fn should_stamp_lifecycle_on_reply_after_success() {
+    // given a reply draft that was sent
+    let mut app = make_reply_app(true);
+    let draft = reply_draft("PRRT_1", "hello");
+    let draft_id = draft.id.clone();
+    app.session.reply_comments.push(draft);
+    app.start_submit(SubmitEvent::Comment);
+    let state = app.submit_state.take().expect("submit state");
+    let mut in_flight = make_in_flight(SubmitEvent::Comment, &[], "abcdef0123", 0);
+    in_flight.replies = state.replies;
+    let response = make_response(987654, "https://example.com/r", "COMMENTED");
+    // when
+    app.apply_submit_success(&in_flight, &response);
+    // then
+    let saved = &app.session.reply_comments[0];
+    assert_eq!(saved.id, draft_id);
+    assert_eq!(saved.lifecycle_state, CommentLifecycleState::Submitted);
+    assert_eq!(saved.remote_review_id.as_deref(), Some("987654"));
+}
+
+#[test]
+fn should_stamp_pushed_draft_on_reply_for_draft_submission() {
+    // given
+    let mut app = make_reply_app(true);
+    app.session
+        .reply_comments
+        .push(reply_draft("PRRT_1", "hello"));
+    app.start_submit(SubmitEvent::Draft);
+    let state = app.submit_state.take().expect("submit state");
+    let mut in_flight = make_in_flight(SubmitEvent::Draft, &[], "abcdef0123", 0);
+    in_flight.replies = state.replies;
+    // when
+    app.apply_submit_success(&in_flight, &make_response(1, "", "PENDING"));
+    // then
+    assert_eq!(
+        app.session.reply_comments[0].lifecycle_state,
+        CommentLifecycleState::PushedDraft
+    );
+}
+
+#[test]
+fn should_keep_replies_local_on_submit_failure() {
+    // given a reply that was sent
+    let mut app = make_reply_app(true);
+    app.session
+        .reply_comments
+        .push(reply_draft("PRRT_1", "hello"));
+    app.start_submit(SubmitEvent::Comment);
+    let state = app.submit_state.take().expect("submit state");
+    let mut in_flight = make_in_flight(SubmitEvent::Comment, &[], "abcdef0123", 0);
+    in_flight.replies = state.replies;
+    // when the submit fails
+    app.finish_pr_submit(in_flight, Err("reply failed; rolled back".to_string()));
+    // then the draft is still a local draft
+    let saved = &app.session.reply_comments[0];
+    assert_eq!(saved.lifecycle_state, CommentLifecycleState::LocalDraft);
+    assert!(saved.remote_review_id.is_none());
+}
+
+#[test]
+fn should_prune_submitted_reply_after_refetch() {
+    // given a reply that was submitted
+    let mut app = make_reply_app(true);
+    let mut sent = reply_draft("PRRT_1", "sent");
+    sent.lifecycle_state = CommentLifecycleState::Submitted;
+    app.session.reply_comments.push(sent);
+    app.session
+        .reply_comments
+        .push(reply_draft("PRRT_1", "still a draft"));
+    // when the thread refetch succeeds
+    deliver_matching_pr_threads_event(
+        &mut app,
+        Ok(vec![remote_thread("PRRT_1", false)]),
+        Ok(Vec::new()),
+    );
+    app.poll_pr_threads_events();
+    // then only the draft stays
+    assert_eq!(app.session.reply_comments.len(), 1);
+    assert_eq!(app.session.reply_comments[0].content, "still a draft");
 }
