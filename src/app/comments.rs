@@ -556,19 +556,9 @@ impl App {
                 .files
                 .get(&path)
                 .and_then(|review| review.line_comments.get(&line))
-                .and_then(|comments| {
-                    let mut side_idx = 0;
-                    for c in comments {
-                        if c.side.unwrap_or(LineSide::New) == side {
-                            if side_idx == index {
-                                return Some(c);
-                            }
-                            side_idx += 1;
-                        }
-                    }
-                    None
-                })
-                .is_some_and(|c| c.is_locked()),
+                // `index` is absolute into the mixed-side Vec (gotcha 14).
+                .and_then(|comments| comments.get(index))
+                .is_some_and(|c| c.side.unwrap_or(LineSide::New) == side && c.is_locked()),
         }
     }
 

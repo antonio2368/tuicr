@@ -1163,6 +1163,43 @@ fn should_detect_locked_comment_under_cursor_for_dd_path() {
 }
 
 #[test]
+fn should_detect_locked_comment_after_other_side_comment_on_same_line() {
+    // given line 10 holds an old-side draft first, then a locked new-side
+    // comment, so the locked one is at absolute index 1 but is the first
+    // new-side comment
+    let mut app = make_pr_app_with_single_modified_file("src/lib.rs");
+    add_line_comment(
+        &mut app,
+        "src/lib.rs",
+        10,
+        line_comment(LineSide::Old, None, Some(10)),
+    );
+    let mut locked = line_comment(LineSide::New, Some(10), None);
+    locked.lifecycle_state = CommentLifecycleState::Submitted;
+    add_line_comment(&mut app, "src/lib.rs", 10, locked);
+    app.rebuild_annotations();
+
+    // when the cursor is on the new-side comment
+    let idx = app
+        .line_annotations
+        .iter()
+        .position(|a| {
+            matches!(
+                a,
+                AnnotatedLine::LineComment {
+                    side: LineSide::New,
+                    ..
+                }
+            )
+        })
+        .expect("expected a new-side LineComment annotation");
+    app.diff_state.cursor_line = idx;
+
+    // then it is reported as locked
+    assert!(app.cursor_on_locked_comment());
+}
+
+#[test]
 fn should_yank_only_the_comment_under_the_cursor() {
     // given two line comments in the same file, `Y` on the second one
     // resolves to that comment's content and not the first.
