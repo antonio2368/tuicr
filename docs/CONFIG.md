@@ -37,6 +37,7 @@ pr_comments_visibility = "unresolved"
 show_commits = true
 show_reviewed = true
 mouse = true
+mouse_scroll_lines = 3
 leader = ","
 editor = "nvim"
 comment_vim = false
@@ -44,6 +45,7 @@ q_quits = false
 comment_tab_width = 4
 wrap = false
 render_markdown = true
+wrap_style = "flow"
 relative_line_numbers = false
 cursor_line = true
 search_highlight = true
@@ -104,6 +106,7 @@ session_header = true
 | `show_commits`             | `true`       | Whether the inline commit selector pane is visible on startup for multi-commit reviews. Toggle with `<leader>s` or `:set commits!`.                        |
 | `show_reviewed`            | `true`       | Whether files already marked reviewed appear in the file tree and the diff. Set `false` to start a session showing only what is left. Toggle with `:set reviewed!`. |
 | `mouse`                    | `true`       | Wheel scrolling, clicks, and drag-to-select.                                                                                                               |
+| `mouse_scroll_lines`       | `3`          | Lines scrolled per mouse wheel tick in the diff, file list, comment list, help, and summary views; the commit list moves its cursor this many rows. Must be between 1 and 100; other values are ignored with a startup warning. |
 | `leader`                   | `;`          | Single-character prefix for panel focus, sidebar toggles, and review-comment shortcuts. Invalid multi-character values are ignored with a startup warning. |
 | `editor`                   | `$EDITOR`    | Editor command for the `e` / `:edit` handoff, split with shell-like quoting rules (e.g. `"code -w"`). Falls back to `$EDITOR`, then `vi`. |
 | `comment_vim`              | `false`      | Vim modal editing in the comment box; toggle at runtime with `:vim`. When off, default emacs/readline bindings.                                            |
@@ -111,7 +114,8 @@ session_header = true
 | `comment_tab_width`        | `4`          | Spaces inserted by Tab while typing in the vim comment box (Insert mode).                                                                                  |
 | `wrap`                     | `false`      | Line wrap in the diff view. Toggle with `:set wrap!`.                                                                                                      |
 | `render_markdown`          | `true`       | Render Markdown in read-only comments and PR descriptions. Set to `false` to start in source mode; override at runtime with `:set render-markdown` or `:set no-render-markdown`. Comment editing always uses source. |
-| `relative_line_numbers`    | `false`      | Show gutter numbers as rendered-row distances from the cursor. Toggle with `:set relativenumber!`.                                                         |
+| `wrap_style`               | `flow`       | Where wrapped unified diff rows continue: `flow` wraps from the left edge, `gutter` keeps wrapped content after the line-number gutter, leaving continuation rows without a line number or change bar. |
+| `relative_line_numbers`    | `false`      | Show gutter numbers as rendered-row distances from the cursor; the cursor line keeps its own line number. Toggle with `:set relativenumber!`.              |
 | `cursor_line`              | `true`       | Highlight the current cursor line and visual selection.                                                                                                    |
 | `search_highlight`         | `true`       | Highlight `/` search matches in the diff view. Clear at runtime with `Esc`; `n` / `N` re-enable.                                                           |
 | `transparent_background`   | `true`       | Let the terminal background show through panels. `false` paints the theme's `panel_bg`.                                                                    |
@@ -120,7 +124,7 @@ session_header = true
 | `review_watch_interval_ms` | `1000`       | Poll interval for persisted review-session changes. Set to `0` to disable automatic local-session reloads.                                                 |
 | `single_file_view`         | `false`      | Start in single-file view for supported review targets. Pristine `--all-files` mode always starts in single-file view.                                     |
 | `username`                 | `"user"`     | Display name stamped on local comments and used as the viewer identity for local comment coloring.                                                         |
-| `diff_watch_interval_ms`   | `0`          | Poll interval for re-reading the local diff so uncommitted changes show without `:e`. The same tick refreshes the commit pane, including the "Staged changes" and "Unstaged changes" rows. `0` (default) disables it. Ignored for PR and `--all-files` reviews. |
+| `diff_watch_interval_ms`   | `0`          | Poll interval for re-reading the local diff so uncommitted changes show without `:e`. The same tick refreshes the commit pane, including the "Staged changes" and "Unstaged changes" rows. A commit-range review, from `-r` or picked in the commit selector, keeps its range in the pane. With `-w` it refreshes only those two rows. Without it the pane never gains them. `0` (default) disables it. Ignored for PR and `--all-files` reviews. |
 | `backend`                  | `libgit2`    | Git backend: `libgit2` or `cli`. Sparse-checkout repos auto-route to `cli`.                                                                                |
 | `comment_types`            | (none)       | Comment categories. Untyped by default. See [Comment types](#comment-types).                                                                               |
 | `export_legend`            | `true`       | Include the `Comment types:` legend in the exported review. Superseded by `legend` under [Export](#export).                                                |
@@ -168,6 +172,8 @@ panel_bg = "#011627"
 bg_highlight = "#1d3b53"
 fg_primary = "#c3ccdc"
 fg_secondary = "#a1aab8"
+# Optional: color selection markers independently of focused pane borders.
+selection_marker = "#242d38"
 # `syntax_theme` points to a local `.tmTheme` file, relative to this file.
 syntax_theme = "my-theme.tmTheme"
 
@@ -180,11 +186,12 @@ mode_bg = "#82aaff"
 
 Notes:
 
-- Every listed color key is required.
+- Palette color keys are required, except for the optional `selection_marker`.
 - Color values accept named terminal colors or `#RRGGBB`.
 - `syntax_theme` is optional. When present it must point to a local `.tmTheme` file.
-- Relative `syntax_theme` paths resolve relative to the local theme TOML file.
+- Relative `syntax_theme` paths resolve relative to the local theme TOML file. If the local theme TOML file is a symlink and the syntax theme is not beside the symlink, tuicr also looks beside the symlink target.
 - If `syntax_theme` is omitted, tuicr falls back to a bundled dark or light syntax theme based on the local theme background.
+- If the configured syntax theme is missing or invalid, tuicr warns and uses the bundled syntax theme while keeping the local UI theme.
 - `theme`, `theme_dark`, and `theme_light` may name either a bundled theme or a local theme file without the `.toml` suffix.
 - A ready-to-copy example lives at [`examples/tuicr-teal.toml`](../examples/tuicr-teal.toml) with its matching [`examples/tuicr-teal-syntax.tmTheme`](../examples/tuicr-teal-syntax.tmTheme) syntax theme.
 
@@ -195,6 +202,28 @@ mkdir -p ~/.config/tuicr/themes
 cp examples/tuicr-teal.toml examples/tuicr-teal-syntax.tmTheme ~/.config/tuicr/themes/
 tuicr --theme tuicr-teal
 ```
+
+### Selection markers
+
+Local themes can set the optional `selection_marker` color independently of
+`border_focused`, which otherwise colors both diff cursor markers/range bars and
+focused pane borders. Selector arrows also use `selection_marker` when set;
+omitting it preserves each indicator's existing appearance.
+
+For matching marker and highlight colors, set these in your **local theme file**:
+
+```toml
+selection_marker = "#242d38" # optional marker foreground
+cursor_line_bg = "#242d38"   # existing diff cursor-row background
+bg_highlight = "#242d38"     # existing list/visual-selection background
+```
+
+The marker setting does not change row backgrounds, focused pane borders, or
+informational text. PR numbers and commit hashes continue to use `cursor_color`.
+It does not add backgrounds to selected commit-range rows that previously had none.
+Values accept the same named colors or `#RRGGBB` syntax as other theme colors;
+an invalid value rejects the theme. Switching themes uses the new theme's marker
+setting; cancelling a theme preview restores the original setting.
 
 ### Resolution precedence
 
@@ -337,7 +366,7 @@ The top-level `export_legend` key predates this section and still works. When bo
 
 tuicr reads `.tuicrignore` from the repository root and excludes matching files from all review diffs. Rules follow gitignore-style pattern matching, including `!` negation.
 
-`.gitignore` is also honored automatically.
+`.gitignore` files are also honored automatically, at every directory level the way git applies them: a nested `.gitignore` can re-include what a parent one ignores.
 
 Example:
 

@@ -110,6 +110,7 @@ impl App {
         }
 
         self.line_annotations.clear();
+        self.colored_hunks.clear();
 
         // Join reply drafts to the threads that show them before anything
         // asks whether a thread is visible: a thread with a draft is always

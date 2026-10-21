@@ -20,13 +20,25 @@ Full reference. Press `?` inside tuicr for an in-app version of this list.
 | `{` / `}` | Jump to previous / next file |
 | `[` / `]` | Jump to previous / next hunk |
 | `m` / `M` | Jump to next / previous comment |
-| `/` | Search within diff (case-insensitive); matches on diff content are highlighted and the status bar shows the `[current/total]` position (headers, comments, and PR info are searchable but not highlighted) |
+| `/` | Search within diff (case-insensitive regex); matches on diff content are highlighted and the status bar shows the `[current/total]` position (headers, comments, and PR info are searchable but not highlighted) |
 | `n` / `N` | Next / previous search match (wraps around) |
 | `Esc` | Clear search-match highlighting; the pattern is kept so `n` / `N` still work |
 | `Enter` | Expand or collapse hidden context between hunks |
 | `zt` | Scroll cursor to top of screen |
 | `zz` | Center cursor on screen |
 | `zb` | Scroll cursor to bottom of screen |
+
+## Diff search
+
+Diff `/` search uses the Rust `regex` syntax, case-insensitively by default,
+like the file-tree include/exclude filters. For example, `foo|bar` matches either
+word, `^fn\s+` finds function declarations, and `foo\.bar` matches a literal dot.
+Plain-text searches keep their existing Unicode case folding. The same compiled
+pattern drives navigation and highlighting in both diff layouts; side-by-side
+columns are matched independently. Zero-width matches (such as `^`) are navigable
+but have no characters to highlight. An invalid expression reports an error
+without moving the cursor or replacing the previous valid search; `n` / `N` can
+still repeat that search. File-tree and help `/` searches remain text searches.
 
 ## Help
 
@@ -115,6 +127,7 @@ considers files that pass the active filters.
 | `<leader>j` | Move focus down (files to comments when visible, otherwise diff) |
 | `<leader>e` | Toggle file list visibility |
 | `<leader>s` | Toggle commit selector visibility (also `:set commits!`) |
+| `<leader>n` | Toggle relative line numbers (also `:set relativenumber!`) |
 | `Enter` | Select file (when file list is focused) |
 
 ## Comment navigator
@@ -199,11 +212,16 @@ an explicit language fence continues to use that declared language.
 | `Tab` / `Shift-Tab` | Cycle comment type forward / backward (per `comment_types` order) |
 | `Enter` / `Ctrl-Enter` / `Ctrl-s` | Save comment |
 | `Shift-Enter` / `Ctrl-j` | Insert newline |
-| `←` / `→` | Move cursor |
-| `↑` / `↓` | Move to previous / next text line |
+| `←` / `→` | Move cursor left / right |
+| `↑` / `↓` | Move cursor up / down one displayed row (default editor) |
 | `Ctrl-w` / `Alt-Backspace` / `Cmd-Backspace` | Delete word |
 | `Ctrl-u` | Clear line |
 | `Esc` / `Ctrl-c` | Cancel |
+
+In the default editor, Up/Down move through wrapped rows and explicit newlines.
+The cursor keeps its column where possible and restores it after crossing a
+shorter row. Horizontal movement or editing sets the column for subsequent
+vertical movement. Up/Down stop at the first or last row.
 
 With `comment_vim = true` the box uses [`edtui`](https://github.com/preiter93/edtui)
 modal editing (Normal/Insert/Visual: `hjkl`, `w`/`b`/`e`, `dd`/`D`/`ciw`/`x`,
@@ -320,14 +338,21 @@ comments that the author publishes from Gerrit's Reply UI.
 | `Enter` | Confirm local commit range, open PR, load more PRs, or resume a saved review |
 | `/` | Filter currently loaded PR rows locally |
 | `r` | In Pull Requests tab, toggle all open PRs / PRs requesting your review |
+| `a` | In Sessions tab, show or hide saved reviews holding no progress |
+| `dd` | In Sessions tab, delete the saved review under the cursor (asks to confirm) |
 | `Esc` | Return to the diff |
 | `:q` | Quit |
 
 The Sessions tab lists saved reviews for the current checkout, so you can pick one
 instead of retyping the commit range it was opened with. Rows show the review target,
 comment count, reviewed files, and age. Reviews with no comments and no reviewed files
-are omitted. Selecting a saved PR review re-fetches it from the forge, the same as
-opening it from the Pull Requests tab.
+are omitted; press `a` to show them. Selecting a saved PR review re-fetches it from the
+forge, the same as opening it from the Pull Requests tab.
+
+Press `dd` to delete the saved review under the cursor. tuicr asks to confirm first, and
+refuses to delete a review that is open in another tuicr, since that process would write
+it straight back. Combine `a` with `dd` to clear out empty sessions left behind by a
+crash, or by `tuicr review delete`/`clear` emptying a review another tuicr had open.
 
 ## Inline commit selector
 

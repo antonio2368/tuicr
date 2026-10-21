@@ -46,7 +46,7 @@ fn create_forge_backend(
     local_checkout: Option<PathBuf>,
     show_pr_checks: bool,
     show_pr_comments: bool,
-) -> Box<dyn ForgeBackend> {
+) -> Box<dyn ForgeBackend + Sync> {
     use crate::forge::traits::ForgeKind;
     match repo.kind {
         ForgeKind::GitHub => {
@@ -713,6 +713,27 @@ impl PullRequestDiffSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
     CopyAndQuit,
+    /// Delete the session under the cursor on the Sessions tab. Unlike
+    /// `CopyAndQuit` this returns to the selector instead of quitting.
+    DeleteSession,
+}
+
+impl ConfirmAction {
+    /// Mode to return to once the prompt is answered either way.
+    pub fn return_mode(self) -> InputMode {
+        match self {
+            ConfirmAction::CopyAndQuit => InputMode::Normal,
+            ConfirmAction::DeleteSession => InputMode::CommitSelect,
+        }
+    }
+
+    /// Prompt shown in the dialog.
+    pub fn prompt(self) -> &'static str {
+        match self {
+            ConfirmAction::CopyAndQuit => "Copy review to clipboard?",
+            ConfirmAction::DeleteSession => "Delete this saved review?",
+        }
+    }
 }
 
 /// Push a `MappedComment` onto the appropriate bucket. Free function so the
@@ -1012,6 +1033,15 @@ pub enum DiffViewMode {
     SideBySide,
 }
 
+/// Where wrapped unified diff rows continue: `Flow` wraps the whole row from
+/// the left edge, `Gutter` keeps wrapped content after the line-number gutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WrapStyle {
+    #[default]
+    Flow,
+    Gutter,
+}
+
 /// Display order for the inline commit selector. The stored `review_commits`
 /// list is always newest-first; this only flips presentation (render + input
 /// mapping), never the underlying data model.
@@ -1152,6 +1182,7 @@ pub struct App {
     pub render_markdown: bool,
     /// Whether file-list rows show per-file added and removed line counts.
     pub show_file_line_stats: bool,
+    pub wrap_style: WrapStyle,
     /// Which side the cursor targets in side-by-side view (old/left vs
     /// new/right). Drives the `▶` caret placement and the side a new line
     /// comment attaches to. Ignored in unified view. Defaults to `New`.
@@ -1171,7 +1202,7 @@ pub struct App {
     pub(crate) command_return_mode: InputMode,
     pub search_buffer: String,
     pub last_search_pattern: Option<String>,
-    pub(crate) search_needle_lower: Option<String>,
+    pub(crate) diff_search_pattern: Option<crate::ui::text_utils::SearchPattern>,
     pub(crate) search_matches: Vec<usize>,
     pub(crate) search_matches_stale: bool,
     pub(crate) search_highlight_visible: bool,
@@ -1180,9 +1211,8 @@ pub struct App {
     pub(crate) overlay_return_mode: InputMode,
     pub comment_buffer: String,
     pub comment_cursor: usize,
-    /// Logical character column retained while moving through short comment
-    /// lines with Up/Down. Cleared by non-vertical cursor movement and edits.
-    pub comment_preferred_column: Option<usize>,
+    /// Screen column retained across consecutive vertical moves in the default editor.
+    pub(crate) comment_preferred_column: Option<usize>,
     /// Config `comment_vim`: vim modal editing in the comment box.
     pub comment_vim_enabled: bool,
     /// Config `q_quits`: restore bare `q` as a quit key in review modes.
@@ -1390,6 +1420,9 @@ pub struct App {
     pub cursor_line_highlight: bool,
     pub leader_key: char,
     pub scroll_offset: usize,
+    /// Lines scrolled per vertical mouse wheel tick (config
+    /// `mouse_scroll_lines`, default 3).
+    pub mouse_scroll_lines: usize,
     pub file_list_area: Option<ratatui::layout::Rect>,
     pub comment_navigator_area: Option<ratatui::layout::Rect>,
     pub diff_area: Option<ratatui::layout::Rect>,
@@ -1414,6 +1447,10 @@ pub struct App {
     pub file_line_count_cache: HashMap<usize, u32>,
     /// Cached annotations describing what each rendered line represents
     pub line_annotations: Vec<AnnotatedLine>,
+    /// Hunks `color_visible_hunks` already visited, as `(file_idx, hunk_idx)`
+    /// so that they aren't re-colored.
+    /// Cleared by `rebuild_annotations`, which runs whenever the diff is replaced.
+    pub colored_hunks: HashSet<(usize, usize)>,
     /// Output to stdout instead of clipboard when exporting
     pub output_to_stdout: bool,
     /// Pending output to print to stdout after TUI exits
@@ -1432,6 +1469,9 @@ pub struct App {
     pub update_info: Option<UpdateInfo>,
     /// Accumulated digit count for {N}G jump-to-line
     pub pending_count: Option<usize>,
+    /// Source line from `--line`, applied once after the first render
+    /// (when the viewport height is known) so the target can be centered.
+    pub pending_start_line: Option<u32>,
 
     // Inline commit selector state (shown at top of diff view for multi-commit reviews)
     /// CommitInfo for commits in the current review (display order: newest first)
@@ -1738,6 +1778,9 @@ pub struct ThemePickerState {
     /// resolution isn't invertible), so the picker keeps the actual value
     /// rather than a name to re-resolve.
     pub original: Option<Theme>,
+    /// Message active before the picker opened, restored with the theme on
+    /// `Esc` so preview warnings do not leak past a cancelled selection.
+    pub original_message: Option<Message>,
 }
 
 impl ThemePickerState {
@@ -1902,6 +1945,7 @@ impl AppStartupOptions<'_> {
 }
 
 mod annotations;
+mod coloring;
 mod comment_vim;
 mod comments;
 mod commits;

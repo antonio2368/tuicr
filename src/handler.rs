@@ -16,7 +16,6 @@ use crate::text_edit::{
     delete_char_before, delete_word_before, next_char_boundary, prev_char_boundary,
 };
 
-const WHEEL_LINES: usize = 3;
 /// Columns scrolled per horizontal mouse wheel tick. Matches the default
 /// step for keyboard arrow scrolling so the two input methods feel
 /// interchangeable.
@@ -202,9 +201,9 @@ pub fn handle_mouse_event(app: &mut App, event: MouseEvent) {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let scroll_up = matches!(event.kind, MouseEventKind::ScrollUp);
             let action = if scroll_up {
-                Action::MouseScrollUp(WHEEL_LINES)
+                Action::MouseScrollUp(app.mouse_scroll_lines)
             } else {
-                Action::MouseScrollDown(WHEEL_LINES)
+                Action::MouseScrollDown(app.mouse_scroll_lines)
             };
             let over_file_list = app.file_list_area.is_some_and(|r| r.contains(pos));
             let over_diff = app.diff_area.is_some_and(|r| r.contains(pos));
@@ -348,7 +347,7 @@ fn wheel_commit_list(app: &mut App, scroll_up: bool) {
     } else {
         scroll_up
     };
-    for _ in 0..WHEEL_LINES {
+    for _ in 0..app.mouse_scroll_lines {
         if scroll_up {
             app.commit_select_up();
         } else {
@@ -558,48 +557,6 @@ fn comment_line_end(buffer: &str, cursor: usize) -> usize {
         Some(pos) => cursor + pos,
         None => buffer.len(),
     }
-}
-
-/// Move through logical text lines, retaining the original character column
-/// across short lines. The cursor is always returned at a UTF-8 boundary.
-fn comment_vertical_cursor(
-    buffer: &str,
-    cursor: usize,
-    preferred_column: Option<usize>,
-    up: bool,
-) -> Option<(usize, usize)> {
-    let cursor = cursor.min(buffer.len());
-    let current_start = comment_line_start(buffer, cursor);
-    let current_column = buffer[current_start..cursor].chars().count();
-    let preferred_column = preferred_column.unwrap_or(current_column);
-    let current_end = comment_line_end(buffer, cursor);
-
-    let (target_start, target_end) = if up {
-        if current_start == 0 {
-            return None;
-        }
-        let target_end = current_start - 1;
-        let target_start = buffer[..target_end]
-            .rfind('\n')
-            .map_or(0, |newline| newline + 1);
-        (target_start, target_end)
-    } else {
-        if current_end == buffer.len() {
-            return None;
-        }
-        let target_start = current_end + 1;
-        let target_end = buffer[target_start..]
-            .find('\n')
-            .map_or(buffer.len(), |offset| target_start + offset);
-        (target_start, target_end)
-    };
-
-    let target = &buffer[target_start..target_end];
-    let target_offset = target
-        .char_indices()
-        .nth(preferred_column)
-        .map_or(target.len(), |(offset, _)| offset);
-    Some((target_start + target_offset, preferred_column))
 }
 
 fn comment_word_left(buffer: &str, cursor: usize) -> usize {
@@ -1383,6 +1340,22 @@ pub fn handle_search_action(app: &mut App, action: Action) {
 
 /// Handle actions in Comment mode (text input for comments)
 pub fn handle_comment_action(app: &mut App, action: Action) {
+    if matches!(
+        action,
+        Action::InsertChar(_)
+            | Action::Paste(_)
+            | Action::DeleteChar
+            | Action::DeleteWord
+            | Action::ClearLine
+            | Action::TextCursorLeft
+            | Action::TextCursorRight
+            | Action::TextCursorLineStart
+            | Action::TextCursorLineEnd
+            | Action::TextCursorWordLeft
+            | Action::TextCursorWordRight
+    ) {
+        app.comment_preferred_column = None;
+    }
     match action {
         Action::InsertChar(c) => {
             app.comment_buffer.insert(app.comment_cursor, c);
@@ -1404,6 +1377,15 @@ pub fn handle_comment_action(app: &mut App, action: Action) {
         Action::SubmitInput => app.save_comment(),
         Action::CycleCommentType => app.cycle_comment_type(),
         Action::CycleCommentTypeReverse => app.cycle_comment_type_reverse(),
+        Action::TextCursorUp | Action::TextCursorDown => {
+            app.comment_cursor = crate::ui::comment_panel::move_comment_cursor(
+                &app.comment_buffer,
+                app.comment_cursor,
+                app.diff_state.viewport_width.saturating_sub(1),
+                matches!(action, Action::TextCursorDown),
+                &mut app.comment_preferred_column,
+            );
+        }
         Action::TextCursorLeft => {
             app.comment_cursor = prev_char_boundary(&app.comment_buffer, app.comment_cursor);
             app.comment_preferred_column = None;
@@ -1411,28 +1393,6 @@ pub fn handle_comment_action(app: &mut App, action: Action) {
         Action::TextCursorRight => {
             app.comment_cursor = next_char_boundary(&app.comment_buffer, app.comment_cursor);
             app.comment_preferred_column = None;
-        }
-        Action::TextCursorUp => {
-            if let Some((cursor, column)) = comment_vertical_cursor(
-                &app.comment_buffer,
-                app.comment_cursor,
-                app.comment_preferred_column,
-                true,
-            ) {
-                app.comment_cursor = cursor;
-                app.comment_preferred_column = Some(column);
-            }
-        }
-        Action::TextCursorDown => {
-            if let Some((cursor, column)) = comment_vertical_cursor(
-                &app.comment_buffer,
-                app.comment_cursor,
-                app.comment_preferred_column,
-                false,
-            ) {
-                app.comment_cursor = cursor;
-                app.comment_preferred_column = Some(column);
-            }
         }
         Action::TextCursorLineStart => {
             app.comment_cursor = comment_line_start(&app.comment_buffer, app.comment_cursor);
@@ -1466,8 +1426,14 @@ pub fn handle_comment_action(app: &mut App, action: Action) {
 
 /// Handle actions in Confirm mode (Y/N prompts)
 pub fn handle_confirm_action(app: &mut App, action: Action) {
+    // Only the quit prompts end the session. A Sessions-tab delete answers
+    // in place and returns to the selector.
+    let quits = app.pending_confirm != Some(app::ConfirmAction::DeleteSession);
     match action {
         Action::ConfirmYes => {
+            if let Some(app::ConfirmAction::DeleteSession) = app.pending_confirm {
+                app.sessions_tab_delete_selected();
+            }
             if let Some(app::ConfirmAction::CopyAndQuit) = app.pending_confirm {
                 let slug = app.session_slug();
                 if app.output_to_stdout {
@@ -1497,11 +1463,11 @@ pub fn handle_confirm_action(app: &mut App, action: Action) {
                 }
             }
             app.exit_confirm_mode();
-            app.should_quit = true;
+            app.should_quit = quits;
         }
         Action::ConfirmNo => {
             app.exit_confirm_mode();
-            app.should_quit = true;
+            app.should_quit = quits;
         }
         Action::Quit => app.should_quit = true,
         _ => {}
@@ -1558,6 +1524,12 @@ fn handle_sessions_target_action(app: &mut App, action: Action) {
         Action::ConfirmCommitSelect => {
             if let Err(e) = app.sessions_tab_select() {
                 app.set_error(format!("Failed to open session: {e}"));
+            }
+        }
+        Action::SessionsTabToggleShowEmpty => app.sessions_tab_toggle_show_empty(),
+        Action::SessionsTabDelete => {
+            if app.sessions_tab.cursor_session().is_some() {
+                app.enter_confirm_mode(app::ConfirmAction::DeleteSession);
             }
         }
         // Space is a no-op: sessions are picked, not multi-selected.
@@ -2133,35 +2105,7 @@ pub fn handle_submit_confirm_action(app: &mut App, action: Action) {
 
 #[cfg(test)]
 mod command_tests {
-    use super::{CommandKind, command_spec_for, comment_vertical_cursor};
-
-    #[test]
-    fn vertical_comment_cursor_keeps_column_through_short_utf8_lines() {
-        let buffer = "αβγ\nx\nδεζ";
-        let third_column = "αβ".len();
-
-        let (on_short_line, preferred) =
-            comment_vertical_cursor(buffer, third_column, None, false).unwrap();
-        assert_eq!(on_short_line, "αβγ\n".len() + "x".len());
-        assert_eq!(preferred, 2);
-
-        let (back_on_long_line, preferred) =
-            comment_vertical_cursor(buffer, on_short_line, Some(preferred), false).unwrap();
-        assert_eq!(back_on_long_line, "αβγ\nx\nδε".len());
-        assert_eq!(preferred, 2);
-    }
-
-    #[test]
-    fn vertical_comment_cursor_stays_at_buffer_boundaries() {
-        assert_eq!(
-            comment_vertical_cursor("first\nsecond", 0, None, true),
-            None
-        );
-        assert_eq!(
-            comment_vertical_cursor("first\nsecond", "first\nsecond".len(), None, false),
-            None
-        );
-    }
+    use super::{CommandKind, command_spec_for};
 
     #[test]
     fn parses_relative_line_number_commands() {

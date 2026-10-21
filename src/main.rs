@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crossterm::{
     event::{self, Event, KeyEventKind},
     execute, queue,
-    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement},
+    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
 
 use tuicr::app::{self, App, AppStartupOptions, FocusedPanel, InputMode};
@@ -26,7 +26,7 @@ use tuicr::input::{
     map_key_to_action_with_q_quits, map_target_filter_mode, map_theme_picker_filter_mode,
 };
 use tuicr::terminal_state::{TerminalFeatures, TerminalSession};
-use tuicr::theme::resolve_theme_with_config;
+use tuicr::theme::{is_syntax_theme_fallback_warning, resolve_theme_with_config};
 use tuicr::vcs::{DiffWhitespaceMode, GitBackendPreference, WhitespaceAutoPolicy};
 use tuicr::{config, handler, profile, ui, update};
 
@@ -39,6 +39,14 @@ const MIN_WIDTH_FOR_FILE_LIST: u16 = 100;
 /// trackpad gesture collapses into one frame, low enough that held-key
 /// auto-repeat still shows progress instead of sitting on a stale frame.
 const EVENT_DRAIN_LIMIT: usize = 32;
+
+fn preferred_startup_warning(warnings: &[String]) -> Option<&str> {
+    warnings
+        .iter()
+        .find(|warning| is_syntax_theme_fallback_warning(warning))
+        .or_else(|| warnings.first())
+        .map(String::as_str)
+}
 
 /// How long the loop may wait for the next event after already consuming
 /// `drained` of them: the first blocks so an idle TUI costs nothing, later ones
@@ -88,7 +96,7 @@ fn main() -> anyhow::Result<()> {
         cli_args.output_to_stdout,
         io::stdin().is_terminal(),
     ) {
-        matches!(supports_keyboard_enhancement(), Ok(true))
+        tuicr::terminal_state::supports_keyboard_enhancement()
     } else {
         false
     };
@@ -306,6 +314,7 @@ fn main() -> anyhow::Result<()> {
     // re-selections during the session (target selector, PR reload) honor it.
     app.commit_order = commit_order;
     app.commit_selection_start = commit_selection;
+    app.pending_start_line = cli_args.start_line;
 
     if let Err(e) = app.ensure_ephemeral_session_file() {
         startup_warnings.push(format!("Failed to initialize review session file: {e}"));
@@ -369,6 +378,9 @@ fn main() -> anyhow::Result<()> {
             app.diff_state.wrap_lines = wrap;
         }
         app.init_render_markdown(cfg.render_markdown());
+        if cfg.wrap_style.as_deref() == Some("gutter") {
+            app.wrap_style = app::WrapStyle::Gutter;
+        }
         app.relative_line_numbers = cfg.relative_line_numbers.unwrap_or(false);
         // Open in single-file view when the user opts in. Pristine
         // `--all-files` already turned it on inside `App::new`, so we
@@ -386,6 +398,9 @@ fn main() -> anyhow::Result<()> {
         if let Some(scroll_offset) = cfg.scroll_offset {
             app.scroll_offset = scroll_offset;
         }
+        if let Some(lines) = cfg.mouse_scroll_lines {
+            app.mouse_scroll_lines = lines;
+        }
         if let Some(interval_ms) = cfg.review_watch_interval_ms {
             app.set_review_watch_interval_ms(interval_ms as u64);
         }
@@ -402,8 +417,8 @@ fn main() -> anyhow::Result<()> {
         app.focused_panel = FocusedPanel::Diff;
     }
 
-    if let Some(message) = startup_warnings.first() {
-        app.set_warning(message.clone());
+    if let Some(message) = preferred_startup_warning(&startup_warnings) {
+        app.set_warning(message);
     }
 
     // Track pending z command for zz centering
@@ -470,6 +485,14 @@ fn main() -> anyhow::Result<()> {
             terminal.draw(|frame| {
                 ui::render(frame, &mut app);
             })?;
+            // `--line` needs the viewport measured by the render above. When
+            // it moves the cursor, repaint inside the same synchronized
+            // update so the unpositioned frame is never presented.
+            if app.apply_pending_start_line() {
+                terminal.draw(|frame| {
+                    ui::render(frame, &mut app);
+                })?;
+            }
             execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
             needs_redraw = false;
         }
@@ -594,6 +617,15 @@ fn main() -> anyhow::Result<()> {
                     if pending_d {
                         pending_d = false;
                         if key.code == crossterm::event::KeyCode::Char('d') {
+                            // In the target selector `dd` deletes the saved
+                            // review under the cursor, not a comment.
+                            if app.input_mode == InputMode::CommitSelect {
+                                handler::handle_commit_select_action(
+                                    &mut app,
+                                    Action::SessionsTabDelete,
+                                );
+                                continue;
+                            }
                             if app.cursor_on_locked_comment() {
                                 let forge = app.forge_display_name();
                                 app.set_message(format!(
@@ -659,6 +691,10 @@ fn main() -> anyhow::Result<()> {
                             }
                             crossterm::event::KeyCode::Char('f') => {
                                 app.toggle_single_file_view();
+                                continue;
+                            }
+                            crossterm::event::KeyCode::Char('n') => {
+                                app.relative_line_numbers = !app.relative_line_numbers;
                                 continue;
                             }
                             _ => {}
@@ -1029,6 +1065,19 @@ fn run_editor_from_tui<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_warning_prefers_syntax_theme_fallback() {
+        let warnings = vec![
+            "Warning: Unknown local theme key 'extra'".to_string(),
+            "Warning: Failed to load syntax theme; using bundled syntax theme".to_string(),
+        ];
+
+        assert_eq!(
+            preferred_startup_warning(&warnings),
+            Some(warnings[1].as_str())
+        );
+    }
 
     #[test]
     fn drain_blocks_once_then_takes_only_queued_events() {

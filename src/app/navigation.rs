@@ -480,6 +480,25 @@ impl App {
             .min(max_scroll);
     }
 
+    /// Apply the `--line` start position once the diff is on screen.
+    ///
+    /// Waits while a selector or other modal is open, and until a render
+    /// has measured the viewport, so `go_to_source_line` can center the
+    /// target. Returns true when it moved the cursor.
+    pub fn apply_pending_start_line(&mut self) -> bool {
+        if self.input_mode != InputMode::Normal
+            || self.line_annotations.is_empty()
+            || self.diff_state.viewport_height == 0
+        {
+            return false;
+        }
+        let Some(line) = self.pending_start_line.take() else {
+            return false;
+        };
+        self.go_to_source_line(line, LineSide::New);
+        true
+    }
+
     pub fn go_to_source_line(&mut self, target_lineno: u32, side: LineSide) {
         let current_file = self.diff_state.current_file_idx;
         let mut result = self.find_source_line_in_diff(target_lineno, side);
@@ -744,6 +763,23 @@ impl App {
         }
     }
 
+    /// Char range `[start, end)` of `content` on each wrapped row of a pane
+    /// `content_width` cells wide.
+    pub(crate) fn content_row_char_ranges(
+        &self,
+        content: &str,
+        content_width: usize,
+    ) -> Vec<(usize, usize)> {
+        let rows_start_at_content =
+            self.diff_view_mode == DiffViewMode::SideBySide || self.wrap_style == WrapStyle::Gutter;
+        if self.diff_state.wrap_lines && rows_start_at_content {
+            return crate::ui::text_utils::wrapped_row_char_ranges(content, content_width);
+        }
+        // Flow-wrapped unified rows also span the gutter, so they keep this
+        // fixed-width approximation.
+        crate::ui::text_utils::fixed_width_row_char_ranges(content, content_width)
+    }
+
     pub fn side_at_x(
         &self,
         inner: ratatui::layout::Rect,
@@ -794,7 +830,12 @@ impl App {
         }
         let which_row = rel - walker;
         let total_chars = content.chars().count();
-        let char_offset = (which_row * geom.content_width + col_in_row).min(total_chars);
+        let row = self
+            .content_row_char_ranges(content, geom.content_width)
+            .get(which_row)
+            .copied()
+            .unwrap_or((total_chars, total_chars));
+        let char_offset = crate::ui::text_utils::char_at_col(content, row, col_in_row);
         Some(SelPoint {
             annotation_idx: idx,
             char_offset,

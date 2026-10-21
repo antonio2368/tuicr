@@ -35,11 +35,19 @@ impl App {
 
         // --file mode: open a single file for annotation without VCS
         if let Some(file_path) = options.file_path {
-            let vcs = Box::new(FileBackend::new(file_path)?);
+            let file_backend = FileBackend::new(file_path)?;
+            let session_source = match file_backend.mode() {
+                crate::vcs::file::FileMode::Single => SessionDiffSource::File,
+                crate::vcs::file::FileMode::Directory => SessionDiffSource::WorkingTree,
+                crate::vcs::file::FileMode::Pristine => {
+                    unreachable!("--file does not construct pristine mode")
+                }
+            };
+            let vcs = Box::new(file_backend);
             let vcs_info = vcs.info().clone();
             let highlighter = theme.syntax_highlighter();
             let diff_files = vcs.get_working_tree_diff(highlighter)?;
-            let session = Self::load_or_create_session(&vcs_info, SessionDiffSource::WorkingTree);
+            let session = Self::load_or_create_session(&vcs_info, session_source);
 
             let mut app = Self::build(
                 vcs,
@@ -494,6 +502,7 @@ impl App {
             relative_line_numbers: false,
             render_markdown: true,
             show_file_line_stats: true,
+            wrap_style: WrapStyle::default(),
             cursor_side: LineSide::New,
             file_list_state: FileListState::default(),
             comment_navigator_state: CommentNavigatorState::default(),
@@ -507,7 +516,7 @@ impl App {
             command_return_mode: InputMode::Normal,
             search_buffer: String::new(),
             last_search_pattern: None,
-            search_needle_lower: None,
+            diff_search_pattern: None,
             search_matches: Vec::new(),
             search_matches_stale: false,
             search_highlight_visible: false,
@@ -593,6 +602,7 @@ impl App {
             cursor_line_highlight: true,
             leader_key: crate::config::DEFAULT_LEADER_KEY,
             scroll_offset: 0,
+            mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
             file_list_area: None,
             comment_navigator_area: None,
             diff_area: None,
@@ -606,12 +616,14 @@ impl App {
             expanded_bottom: HashMap::new(),
             file_line_count_cache: HashMap::new(),
             line_annotations: Vec::new(),
+            colored_hunks: HashSet::new(),
             output_to_stdout,
             pending_stdout_output: None,
             comment_cursor_screen_pos: None,
             comment_input_annotation_offset: None,
             update_info: None,
             pending_count: None,
+            pending_start_line: None,
             review_commits: Vec::new(),
             pr_commits: Vec::new(),
             pr_last_reviewed_commit_index: None,

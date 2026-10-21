@@ -80,6 +80,7 @@ tuicr                       # Pick from a commit selector
 tuicr tui                   # Same TUI, explicit subcommand
 tuicr -w                    # Uncommitted changes (skip selector)
 tuicr -r main..HEAD         # Commit range
+tuicr --file f.md --line 42 # Annotate a file, starting at line 42
 tuicr pr 125                # GitHub, Gitea, Bitbucket, or Azure DevOps PR, or Gerrit change
 tuicr pr 125 --remote up    # Use a named Git remote's fetch URL
 tuicr mr 125                # GitLab MR
@@ -237,7 +238,9 @@ TUI sessions with `"active": true`.
 Inside the TUI, the review target selector's **Sessions** tab lists the saved
 reviews for the current checkout, so you can resume one by picking it instead of
 retyping the commit range it was opened with. Open it with `:sessions` or cycle
-to it with `Tab`.
+to it with `Tab`. Press `dd` to delete the review under the cursor after a
+confirmation prompt, and `a` to reveal reviews holding no comments and no
+reviewed files, which are hidden by default.
 
 ## Library API
 
@@ -318,7 +321,7 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `{` / `}` | Previous / next file |
 | `[` / `]` | Previous / next hunk |
 | `m` / `M` | Next / previous comment |
-| `/` | Search the diff, the file tree, or help — whichever is focused/open (case-insensitive) |
+| `/` | Search the diff by case-insensitive regex, or search the file tree/help by text — whichever is focused/open |
 | `n` / `N` | Next / previous search match (wraps); matches stay highlighted — `Esc` clears |
 | `i` / `e` (file tree) | Filter files in / out by regex; narrows the tree **and** the diff |
 | `I` / `E` (file tree) | Clear the include / exclude filter |
@@ -338,6 +341,9 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `:set render-markdown` / `:set no-render-markdown` | Enable / disable rendered Markdown in comments and PR descriptions (enabled by default; configurable with `render_markdown`) |
 | `Tab` in `:` prompt | Complete or cycle commands |
 | `?` | Toggle full help |
+
+While composing a comment in the default editor, `↑` / `↓` move one displayed row,
+including wrapped rows, preserving the column where possible.
 
 Full reference in [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md).
 

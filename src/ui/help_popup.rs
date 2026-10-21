@@ -184,7 +184,7 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 "  /         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Search within diff (case-insensitive)"),
+            Span::raw("Search within diff (case-insensitive regex)"),
         ]),
         Line::from(vec![
             Span::styled(
@@ -255,6 +255,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw("Toggle single-file view (also `:focus` / `:f`)"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("  {leader}n        "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Toggle relative line numbers (also `:set relativenumber!`)"),
         ]),
         Line::from(vec![
             Span::styled(
@@ -367,6 +374,20 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw("Toggle PRs requesting your review"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  a         ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Show/hide empty saved reviews (Sessions tab)"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  dd        ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Delete saved review, with confirm (Sessions tab)"),
         ]),
         Line::from(vec![
             Span::styled(
@@ -631,6 +652,7 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         comment_mode_row("Enter", "Save comment"),
         comment_mode_row("Ctrl-S", "Save comment"),
         comment_mode_row("Shift-Enter/Alt-Enter/Ctrl-J", "Insert newline"),
+        comment_mode_row("Up/Down", "Previous/next displayed row (default editor)"),
         comment_mode_row("Ctrl-A/E", "Line start/end"),
         comment_mode_row("Up/Down", "Previous/next text line"),
         comment_mode_row("Ctrl/Alt-Left/Right", "Word left/right"),

@@ -120,6 +120,10 @@ pub enum Action {
     BeginTargetFilter,
     /// Toggle PR tab between all open PRs and PRs awaiting your review (`r`).
     TogglePrReviewRequestedFilter,
+    /// Sessions tab: show or hide sessions holding no review progress.
+    SessionsTabToggleShowEmpty,
+    /// Sessions tab: delete the session under the cursor, after a confirm.
+    SessionsTabDelete,
 
     // Submit resolver
     /// Move resolver cursor down (`j` / Down).
@@ -385,10 +389,10 @@ fn map_comment_mode(key: KeyEvent) -> Action {
         {
             Action::TextCursorLineEnd
         }
-        (KeyCode::Left, KeyModifiers::NONE) => Action::TextCursorLeft,
-        (KeyCode::Right, KeyModifiers::NONE) => Action::TextCursorRight,
         (KeyCode::Up, KeyModifiers::NONE) => Action::TextCursorUp,
         (KeyCode::Down, KeyModifiers::NONE) => Action::TextCursorDown,
+        (KeyCode::Left, KeyModifiers::NONE) => Action::TextCursorLeft,
+        (KeyCode::Right, KeyModifiers::NONE) => Action::TextCursorRight,
         // Editing
         (KeyCode::Backspace, mods)
             if mods.contains(KeyModifiers::ALT)
@@ -516,6 +520,9 @@ fn map_commit_select_mode_with_q_quits(key: KeyEvent, q_quits: bool) -> Action {
         (KeyCode::BackTab, _) => Action::TargetSelectorTabPrev,
         (KeyCode::Char('/'), _) => Action::BeginTargetFilter,
         (KeyCode::Char('r'), KeyModifiers::NONE) => Action::TogglePrReviewRequestedFilter,
+        // Sessions-tab only; the other tabs ignore these in their dispatch.
+        (KeyCode::Char('a'), KeyModifiers::NONE) => Action::SessionsTabToggleShowEmpty,
+        (KeyCode::Char('d'), KeyModifiers::NONE) => Action::PendingDCommand,
         _ => Action::None,
     }
 }

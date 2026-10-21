@@ -52,6 +52,9 @@ impl App {
         // refreshed by future `gh pr view` calls in PR 6.
         self.current_pr_head = Some(details.head_sha.clone());
         self.input_mode = InputMode::Normal;
+        // A prompt raised on the selector (e.g. a Sessions-tab delete) while
+        // the PR was loading belongs to a screen that is now gone.
+        self.pending_confirm = None;
         self.focused_panel = FocusedPanel::Diff;
         self.clear_expanded_gaps();
         self.commit_list.clear();
@@ -640,6 +643,10 @@ impl App {
                 &opened.commits,
                 &opened.review_metadata,
             );
+            // Keep the active base in sync even when the head has not changed.
+            if let DiffSource::PullRequest(pr) = &mut self.diff_source {
+                pr.base_sha = opened.details.base_sha.clone();
+            }
             self.diff_files = opened.diff_files;
             self.pr_info = Some(opened.pr_info);
             self.clear_expanded_gaps();
@@ -697,7 +704,7 @@ impl App {
     #[allow(dead_code)]
     pub fn reload_pull_request_with_backend(
         &mut self,
-        backend: Box<dyn ForgeBackend>,
+        backend: Box<dyn ForgeBackend + Sync>,
         local_checkout: Option<std::path::PathBuf>,
     ) -> Result<bool> {
         use crate::forge::pr_open::open_pull_request;
@@ -737,6 +744,10 @@ impl App {
                 &opened.commits,
                 &opened.review_metadata,
             );
+            // Keep the active base in sync even when the head has not changed.
+            if let DiffSource::PullRequest(pr) = &mut self.diff_source {
+                pr.base_sha = opened.details.base_sha.clone();
+            }
             self.diff_files = opened.diff_files;
             self.pr_info = Some(opened.pr_info);
             self.clear_expanded_gaps();
@@ -1313,7 +1324,7 @@ impl App {
     pub fn open_pr_with_backend(
         &mut self,
         summary: &crate::forge::traits::PullRequestSummary,
-        backend: Box<dyn ForgeBackend>,
+        backend: Box<dyn ForgeBackend + Sync>,
         local_checkout: Option<std::path::PathBuf>,
     ) -> Result<()> {
         use crate::forge::pr_open::open_pull_request;
