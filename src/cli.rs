@@ -207,6 +207,24 @@ pub enum ReviewCommand {
         all: bool,
     },
 
+    /// Print the remote review threads stored in a PR session, as last
+    /// loaded by the TUI. Does not use the network.
+    Threads {
+        /// Session slug from `tuicr review list` (PR), or path to a session
+        /// JSON file.
+        #[arg(long, value_name = "SESSION")]
+        session: String,
+
+        /// Repo selector used to resolve a local session slug (path or
+        /// `owner/repo`). PR slugs and JSON paths resolve without it.
+        #[arg(long, value_name = "PATH|OWNER/REPO", default_value = ".")]
+        repo: PathBuf,
+
+        /// Also print resolved and outdated threads.
+        #[arg(long)]
+        all: bool,
+    },
+
     /// Add a local draft comment to a persisted session.
     Add {
         /// Session slug from `tuicr review list` (local or PR), or path to a
@@ -245,6 +263,16 @@ pub enum ReviewCommand {
         /// Diff side for line and range comments.
         #[arg(long, value_enum, default_value_t = LineSideArg::New)]
         side: LineSideArg,
+
+        /// Reply to an existing remote thread instead of starting a new one.
+        /// Takes a thread id or the id of any comment in the thread, as
+        /// reported by `tuicr review threads`. PR sessions only.
+        #[arg(
+            long = "reply-to",
+            value_name = "ID",
+            conflicts_with_all = ["file", "line", "end_line", "side"]
+        )]
+        reply_to: Option<String>,
 
         /// Author stamped on the new comment. Pass an explicit value when
         /// invoking from an agent (e.g. `--username "Claude Opus 4.7"`) so
@@ -1107,6 +1135,7 @@ mod tests {
                 line: Some(42),
                 end_line: None,
                 side: LineSideArg::Old,
+                reply_to: None,
                 username: None,
                 content: Some("Handle the empty case".to_string()),
             })
@@ -1139,6 +1168,7 @@ mod tests {
                 line: None,
                 end_line: None,
                 side: LineSideArg::New,
+                reply_to: None,
                 username: None,
                 content: None,
             })
@@ -1185,5 +1215,110 @@ mod tests {
         ])
         .expect_err("parse should fail");
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn should_parse_review_threads_command() {
+        let parsed = parse_for_test(&["tuicr", "review", "threads", "--session", "gh:o/r/pr/1"])
+            .expect("parse should succeed");
+        assert_eq!(
+            parsed.review_command,
+            Some(ReviewCommand::Threads {
+                session: "gh:o/r/pr/1".to_string(),
+                repo: PathBuf::from("."),
+                all: false,
+            })
+        );
+    }
+
+    #[test]
+    fn should_parse_review_threads_all_flag() {
+        let parsed = parse_for_test(&[
+            "tuicr",
+            "review",
+            "threads",
+            "--session",
+            "gh:o/r/pr/1",
+            "--all",
+        ])
+        .expect("parse should succeed");
+        assert_eq!(
+            parsed.review_command,
+            Some(ReviewCommand::Threads {
+                session: "gh:o/r/pr/1".to_string(),
+                repo: PathBuf::from("."),
+                all: true,
+            })
+        );
+    }
+
+    #[test]
+    fn should_parse_review_add_reply_to() {
+        let parsed = parse_for_test(&[
+            "tuicr",
+            "review",
+            "add",
+            "--session",
+            "gh:o/r/pr/1",
+            "--reply-to",
+            "PRRT_abc",
+            "Done in the next commit",
+        ])
+        .expect("parse should succeed");
+        assert_eq!(
+            parsed.review_command,
+            Some(ReviewCommand::Add {
+                session: "gh:o/r/pr/1".to_string(),
+                input: None,
+                repo: PathBuf::from("."),
+                comment_type: "none".to_string(),
+                file: None,
+                line: None,
+                end_line: None,
+                side: LineSideArg::New,
+                reply_to: Some("PRRT_abc".to_string()),
+                username: None,
+                content: Some("Done in the next commit".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn should_reject_reply_to_with_target_file() {
+        // given --reply-to combined with a location flag
+        let err = parse_for_test(&[
+            "tuicr",
+            "review",
+            "add",
+            "--session",
+            "gh:o/r/pr/1",
+            "--reply-to",
+            "PRRT_abc",
+            "--target-file",
+            "src/main.rs",
+            "note",
+        ])
+        .expect_err("parse should fail");
+
+        // then clap reports the conflict
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn should_reject_reply_to_with_line() {
+        let err = parse_for_test(&[
+            "tuicr",
+            "review",
+            "add",
+            "--session",
+            "gh:o/r/pr/1",
+            "--reply-to",
+            "PRRT_abc",
+            "--side",
+            "old",
+            "note",
+        ])
+        .expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 }

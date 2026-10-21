@@ -245,6 +245,27 @@ never renders — invisible to the user, successful-looking to you. Re-read
 your comments from the user's, and keep the returned `id`s to identify the exact
 comments in later reads.
 
+### Reply to existing PR threads
+
+In a PR session, answer a reviewer's thread instead of opening a duplicate one.
+`review threads` reads the threads the TUI last loaded; it does not call the
+forge, so the PR must have been opened in tuicr. An empty list means the TUI has
+not loaded the threads yet.
+
+```bash
+tuicr review threads --session gh:owner/repo/pr/123            # active threads
+tuicr review threads --session gh:owner/repo/pr/123 --all      # also resolved/outdated
+tuicr review add --session gh:owner/repo/pr/123 \
+  --reply-to <thread_id or comment id> --username "Codex" \
+  "Fixed in the next commit."
+```
+
+`--reply-to` cannot be combined with `--target-file`, `--line`, `--end-line`, or
+`--side`. In JSON use `{"reply_to":"<id>","content":"..."}`. The reply is a local
+draft until the user submits the review. `review comments` lists replies after
+the other comments, with a `reply_to` object. If the forge does not support
+replies yet, `--reply-to` fails; use a normal comment then.
+
 ## Legacy Export Output
 
 Older wrapper-driven flows may emit:

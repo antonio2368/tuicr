@@ -1,5 +1,6 @@
 pub mod comment;
 pub mod diff_types;
+pub mod remote_thread;
 pub mod review;
 
 pub use comment::{Comment, CommentType, LineRange, LineSide};

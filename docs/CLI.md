@@ -17,7 +17,8 @@ Related references: [CONFIG.md](CONFIG.md) for the config file and themes,
 | `tuicr pr <target>` (`tuicr mr`) | Review a pull request / merge request |
 | `tuicr tui pr <target>` (`tuicr tui mr`) | Same, under the explicit TUI subcommand |
 | `tuicr review list` | List persisted review sessions |
-| `tuicr review add` | Add a local draft comment to a session |
+| `tuicr review threads` | Print the remote review threads stored in a PR session |
+| `tuicr review add` | Add a local draft comment to a session (`--reply-to` answers a remote thread) |
 | `tuicr review comments` (`tuicr review get`) | Print a session's comments |
 | `tuicr update [VERSION]` | Update the installed binary |
 
@@ -154,7 +155,7 @@ nothing" apart from "quit without looking".
 TUI itself rendered to `/dev/tty`. Combined with the two stderr markers, that
 keeps stdout clean for a pipe.
 
-All three `tuicr review` subcommands print pretty JSON to stdout and nothing
+All `tuicr review` subcommands print pretty JSON to stdout and nothing
 else. There is no `--json` flag because JSON is the only format. See
 [REVIEW_CLI.md](REVIEW_CLI.md) for the schemas.
 

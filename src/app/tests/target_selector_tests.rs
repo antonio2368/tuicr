@@ -2961,6 +2961,112 @@ fn should_apply_remote_threads_event_when_relevant() {
     assert_eq!(app.forge_review_threads[0].comments[0].body, "delayed");
 }
 
+/// Open a PR with no threads and deliver `threads` through the fetch channel
+/// as the background fetch would.
+fn deliver_threads_event(
+    app: &mut App,
+    threads: std::result::Result<Vec<RemoteReviewThread>, String>,
+    summaries: std::result::Result<Vec<crate::forge::remote_comments::RemoteReviewSummary>, String>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.pr_threads_rx = Some(rx);
+    app.forge_review_threads_loading = true;
+    let pr_key = match &app.diff_source {
+        DiffSource::PullRequest(pr) => pr.key.clone(),
+        _ => panic!("expected PR mode"),
+    };
+    tx.send(crate::app::PrThreadsEvent::Done {
+        repository: pr_key.repository.clone(),
+        pr_number: pr_key.number,
+        head_sha: pr_key.head_sha.clone(),
+        threads,
+        summaries,
+    })
+    .unwrap();
+    app.poll_pr_threads_events();
+}
+
+fn open_pr_without_threads(app: &mut App) {
+    let summary = sample_pr(42, "answer");
+    let backend = Box::new(ThreadAwareForgeBackend::new(
+        test_pr_details(42, "answer"),
+        crate::forge::github::gh::tests_fixture::SIMPLE_PATCH.to_string(),
+        Vec::new(),
+    ));
+    app.open_pr_with_backend(&summary, backend, None).unwrap();
+}
+
+#[test]
+fn should_write_thread_snapshot_after_successful_fetch() {
+    // given a PR session open without threads
+    let mut app = build_app();
+    open_pr_without_threads(&mut app);
+    assert!(app.session.remote_threads.is_empty());
+
+    // when a fetch succeeds
+    let mut thread = sample_thread(2, "\n  first line\nsecond line", false, false);
+    thread.side = RemoteCommentSide::Left;
+    deliver_threads_event(&mut app, Ok(vec![thread]), Ok(Vec::new()));
+
+    // then the session holds a trimmed snapshot of the thread
+    assert_eq!(app.session.remote_threads.len(), 1);
+    let snapshot = &app.session.remote_threads[0];
+    assert_eq!(snapshot.thread_id, "T");
+    assert_eq!(snapshot.path, "src/lib.rs");
+    assert_eq!(snapshot.line, Some(2));
+    assert_eq!(snapshot.side, LineSide::Old);
+    assert_eq!(snapshot.comments[0].id, "C");
+    assert_eq!(snapshot.comments[0].author.as_deref(), Some("alice"));
+    assert_eq!(snapshot.comments[0].first_line, "first line");
+    // and the stub backend does not support replies
+    assert!(!app.session.replies_supported);
+}
+
+#[test]
+fn should_not_clear_snapshot_after_failed_fetch() {
+    // given a snapshot from an earlier successful fetch
+    let mut app = build_app();
+    open_pr_without_threads(&mut app);
+    deliver_threads_event(
+        &mut app,
+        Ok(vec![sample_thread(2, "kept", false, false)]),
+        Ok(Vec::new()),
+    );
+    assert_eq!(app.session.remote_threads.len(), 1);
+
+    // when the next fetch fails, and when it only fails for the summaries
+    deliver_threads_event(&mut app, Err("boom".to_string()), Ok(Vec::new()));
+    assert_eq!(app.session.remote_threads.len(), 1);
+    deliver_threads_event(&mut app, Ok(Vec::new()), Err("boom".to_string()));
+
+    // then the previous snapshot is kept
+    assert_eq!(app.session.remote_threads.len(), 1);
+    assert_eq!(app.session.remote_threads[0].comments[0].first_line, "kept");
+}
+
+#[test]
+fn should_not_write_snapshot_from_stale_threads_event() {
+    // given a PR open, and a result for a different PR
+    let mut app = build_app();
+    open_pr_without_threads(&mut app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.pr_threads_rx = Some(rx);
+    tx.send(crate::app::PrThreadsEvent::Done {
+        repository: ForgeRepository::github("github.com", "agavra", "tuicr"),
+        pr_number: 999,
+        head_sha: "definitely-not-this".into(),
+        threads: Ok(vec![sample_thread(2, "stale", false, false)]),
+        summaries: Ok(Vec::new()),
+    })
+    .unwrap();
+
+    // when
+    app.poll_pr_threads_events();
+
+    // then the snapshot stays empty
+    assert!(app.session.remote_threads.is_empty());
+}
+
 #[test]
 fn should_discard_stale_remote_threads_event_after_switching_pr() {
     // given a PR open, then user switches to a different PR while a

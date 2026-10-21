@@ -343,9 +343,11 @@ pub enum AnnotatedLine {
         side: LineSide,
         comment_idx: usize,
     },
-    /// A read-only line of a rendered remote review thread. Cursor cannot
-    /// edit or reply to these in v1; the annotation is informational so
-    /// hit-testing and scroll math stay correct.
+    /// A line of a rendered remote review thread. The thread text is
+    /// read-only, but the thread can be replied to (reply drafts live in
+    /// `ReviewSession::reply_comments`). A small snapshot of the threads is
+    /// persisted in the session for the CLI; the annotation itself keeps
+    /// hit-testing and scroll math correct.
     RemoteThreadLine {
         thread_idx: usize,
         /// The root comment or reply whose rendered box row this is.

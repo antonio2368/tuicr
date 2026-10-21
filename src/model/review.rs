@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use super::comment::{Comment, LineSide};
 use super::diff_types::{DiffFile, FileStatus};
+use super::remote_thread::RemoteThreadRef;
 use crate::forge::remote_comments::PrCommentsVisibility;
 use crate::forge::traits::PrSessionKey;
 
@@ -142,6 +143,15 @@ pub struct ReviewSession {
     /// send a reply as a duplicate thread. Each entry has `reply_to` set.
     #[serde(default)]
     pub reply_comments: Vec<Comment>,
+    /// Remote threads from the last successful fetch, written by the TUI so
+    /// `tuicr review threads` and `review add --reply-to` work offline.
+    /// A failed fetch keeps the previous snapshot.
+    #[serde(default)]
+    pub remote_threads: Vec<RemoteThreadRef>,
+    /// Whether the forge behind this PR session accepts thread replies.
+    /// Written with `remote_threads`.
+    #[serde(default)]
+    pub replies_supported: bool,
     pub files: HashMap<PathBuf, FileReview>,
     pub session_notes: Option<String>,
 }
@@ -173,6 +183,8 @@ impl ReviewSession {
             updated_at: now,
             review_comments: Vec::new(),
             reply_comments: Vec::new(),
+            remote_threads: Vec::new(),
+            replies_supported: false,
             files: HashMap::new(),
             session_notes: None,
         }

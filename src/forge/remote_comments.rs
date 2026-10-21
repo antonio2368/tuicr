@@ -1,12 +1,17 @@
 //! Remote review comment/thread models.
 //!
-//! These types carry existing GitHub review discussions into the App for
-//! read-only display, filtering, and export. They are deliberately
-//! source-of-truth-on-remote: we never mutate, reply to, or persist them
-//! locally past the in-memory cache.
+//! These types carry existing forge review discussions into the App for
+//! display, filtering, export, and replies. The forge stays the source of
+//! truth: threads are never mutated locally, and only a small snapshot
+//! (`RemoteThreadRef`, ids and first lines) is persisted in the session so the
+//! CLI can resolve reply targets offline. Reply drafts live in
+//! `ReviewSession::reply_comments`.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::model::LineSide;
+use crate::model::remote_thread::{RemoteCommentRef, RemoteThreadRef, first_line_of};
 
 /// Which side of the diff a remote comment anchors to.
 ///
@@ -19,6 +24,15 @@ pub enum RemoteCommentSide {
 }
 
 impl RemoteCommentSide {
+    /// The local diff side this anchor maps to: head side is `New`, base side
+    /// is `Old`.
+    pub fn line_side(self) -> LineSide {
+        match self {
+            RemoteCommentSide::Right => LineSide::New,
+            RemoteCommentSide::Left => LineSide::Old,
+        }
+    }
+
     pub fn parse(value: &str) -> Self {
         match value.to_ascii_uppercase().as_str() {
             "LEFT" => RemoteCommentSide::Left,
@@ -117,6 +131,28 @@ pub struct RemoteReviewThread {
     pub is_outdated: bool,
     /// Root comment first, replies in posted order.
     pub comments: Vec<RemoteReviewComment>,
+}
+
+impl From<&RemoteReviewThread> for RemoteThreadRef {
+    fn from(thread: &RemoteReviewThread) -> Self {
+        Self {
+            thread_id: thread.id.clone(),
+            path: thread.path.clone(),
+            line: thread.line,
+            side: thread.side.line_side(),
+            is_resolved: thread.is_resolved,
+            is_outdated: thread.is_outdated,
+            comments: thread
+                .comments
+                .iter()
+                .map(|comment| RemoteCommentRef {
+                    id: comment.id.clone(),
+                    author: comment.author.clone(),
+                    first_line: first_line_of(&comment.body),
+                })
+                .collect(),
+        }
+    }
 }
 
 impl RemoteReviewThread {

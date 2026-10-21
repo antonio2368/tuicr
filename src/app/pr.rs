@@ -1211,6 +1211,17 @@ impl App {
                     }
                 }
                 if !had_error {
+                    // Snapshot for the CLI. Only a full success writes it: a
+                    // stale snapshot is better than an empty one.
+                    self.session.remote_threads = self
+                        .forge_review_threads
+                        .iter()
+                        .map(crate::model::remote_thread::RemoteThreadRef::from)
+                        .collect();
+                    self.session.replies_supported = self
+                        .forge_backend
+                        .as_ref()
+                        .is_some_and(|backend| backend.supports_thread_replies());
                     self.prune_locked_comments();
                     let _ = self.save_current_session_merging_external();
                 }

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::cli::{LineSideArg, ReviewCommand};
 use crate::config;
 use crate::error::{Result, TuicrError};
+use crate::model::comment::ReplyTarget;
 use crate::model::comment::{self, CommentLifecycleState};
+use crate::model::remote_thread::RemoteThreadRef;
 use crate::model::{ClearScope, Comment, CommentType, LineRange, LineSide, ReviewSession};
 use crate::persistence::storage;
 use crate::review_store::{
@@ -34,6 +36,7 @@ fn run_with_writer(command: ReviewCommand, out: &mut impl Write) -> Result<()> {
             line,
             end_line,
             side,
+            reply_to,
             username,
             content,
         } => add_comment(
@@ -46,11 +49,13 @@ fn run_with_writer(command: ReviewCommand, out: &mut impl Write) -> Result<()> {
                 line,
                 end_line,
                 side,
+                reply_to,
                 username,
                 content,
             },
             out,
         ),
+        ReviewCommand::Threads { session, repo, all } => show_threads(&session, &repo, all, out),
         ReviewCommand::Comments { session, repo } => show_comments(&session, &repo, out),
         ReviewCommand::Delete {
             session,
@@ -126,6 +131,7 @@ struct AddCommentOptions {
     line: Option<u32>,
     end_line: Option<u32>,
     side: LineSideArg,
+    reply_to: Option<String>,
     username: Option<String>,
     content: Option<String>,
 }
@@ -139,7 +145,12 @@ fn add_comment(
     let store = ReviewStore::new();
     let session_ref = resolve_session_ref(&store, repo, session)?;
     let request_parts = build_add_request_parts(options)?;
-    let target = request_parts.target;
+    let target = match &request_parts.reply_to {
+        Some(id) => CommentTarget::Reply {
+            target: resolve_reply_target(&store.get_review(&session_ref)?, id)?,
+        },
+        None => request_parts.target,
+    };
     let comment_type = CommentType::from_id(&request_parts.comment_type);
     // One config read serves both the type check and the author fallback.
     let config = config::load_config()
@@ -165,8 +176,13 @@ fn add_comment(
     Ok(())
 }
 
+#[derive(Debug)]
 struct AddRequestParts {
+    /// Ignored (a placeholder) when `reply_to` is set: the reply target needs
+    /// the session snapshot, so `add_comment` resolves it.
     target: CommentTarget,
+    /// Thread id or comment id to reply to.
+    reply_to: Option<String>,
     comment_type: String,
     content: String,
     username: Option<String>,
@@ -232,6 +248,7 @@ fn build_add_request_parts(options: AddCommentOptions) -> Result<AddRequestParts
     let mut end_line = options.end_line;
     let mut side = options.side;
     let mut username = options.username;
+    let mut reply_to = options.reply_to;
     let mut target = None;
 
     if let Some(input) = options.input {
@@ -245,8 +262,24 @@ fn build_add_request_parts(options: AddCommentOptions) -> Result<AddRequestParts
         if payload.username.is_some() {
             username = payload.username;
         }
-        if let Some(payload_target) = payload.target {
-            target = Some(payload_target.into_comment_target()?);
+        if payload.reply_to.is_some() {
+            reply_to = payload.reply_to;
+            // A reply never carries a location, whichever form names it.
+            if payload.target.is_some()
+                || payload.file.is_some()
+                || payload.line.is_some()
+                || payload.start_line.is_some()
+                || payload.end_line.is_some()
+                || payload.side.is_some()
+            {
+                return Err(reply_with_location_error());
+            }
+        } else if let Some(payload_target) = payload.target {
+            if let Some(thread_id) = payload_target.reply_thread_id()? {
+                reply_to = Some(thread_id);
+            } else {
+                target = Some(payload_target.into_comment_target()?);
+            }
         } else {
             if let Some(payload_file) = payload.file {
                 file = Some(payload_file);
@@ -268,16 +301,69 @@ fn build_add_request_parts(options: AddCommentOptions) -> Result<AddRequestParts
             "comment text is required either as COMMENT or JSON field `content`".to_string(),
         )
     })?;
-    let target = match target {
-        Some(target) => target,
-        None => build_comment_target(file, line, end_line, side)?,
+    if reply_to.is_some() && (file.is_some() || line.is_some() || end_line.is_some()) {
+        return Err(reply_with_location_error());
+    }
+    let target = match (&reply_to, target) {
+        (Some(_), _) => CommentTarget::Review,
+        (None, Some(target)) => target,
+        (None, None) => build_comment_target(file, line, end_line, side)?,
     };
 
     Ok(AddRequestParts {
         target,
+        reply_to,
         comment_type,
         content,
         username,
+    })
+}
+
+fn reply_with_location_error() -> TuicrError {
+    TuicrError::InvalidInput(
+        "a reply targets an existing thread: do not combine it with file, line, or side"
+            .to_string(),
+    )
+}
+
+/// Resolve `id` (a thread id, or the id of any comment in the thread) against
+/// the thread snapshot the TUI persisted in the session.
+fn resolve_reply_target(session: &ReviewSession, id: &str) -> Result<ReplyTarget> {
+    let Some(key) = &session.pr_session_key else {
+        return Err(TuicrError::InvalidInput(
+            "reply targets exist only in PR sessions".to_string(),
+        ));
+    };
+    if !session.replies_supported {
+        return Err(TuicrError::InvalidInput(format!(
+            "{} replies are not supported",
+            key.repository.kind.display_name()
+        )));
+    }
+    let thread = session
+        .remote_threads
+        .iter()
+        .find(|thread| thread.thread_id == id || thread.comments.iter().any(|c| c.id == id))
+        .ok_or_else(|| {
+            TuicrError::InvalidInput(format!(
+                "no thread or comment with id {id} in the session snapshot; run `tuicr review threads`"
+            ))
+        })?;
+    if thread.is_resolved {
+        eprintln!(
+            "Warning: thread {} is resolved; the reply is still stored",
+            thread.thread_id
+        );
+    }
+    let root = thread.comments.first();
+    Ok(ReplyTarget {
+        thread_id: thread.thread_id.clone(),
+        root_comment_id: root.map(|c| c.id.clone()),
+        // A review-level thread (GitLab general note, ...) has no path.
+        path: (!thread.path.is_empty()).then(|| thread.path.clone()),
+        line: thread.line,
+        side: Some(thread.side),
+        root_author: root.and_then(|c| c.author.clone()),
     })
 }
 
@@ -316,6 +402,9 @@ struct AddCommentPayload {
     end_line: Option<u32>,
     #[serde(default)]
     side: Option<String>,
+    /// Thread id or comment id to reply to (flat form of the `reply` target).
+    #[serde(default)]
+    reply_to: Option<String>,
     #[serde(default, alias = "author")]
     username: Option<String>,
 }
@@ -334,9 +423,36 @@ struct JsonCommentTarget {
     end_line: Option<u32>,
     #[serde(default)]
     side: Option<String>,
+    /// Thread id or comment id, for `"type": "reply"`.
+    #[serde(default)]
+    thread_id: Option<String>,
 }
 
 impl JsonCommentTarget {
+    /// The thread id when this target is a reply, `None` for a location
+    /// target. A reply target must not carry a location.
+    fn reply_thread_id(&self) -> Result<Option<String>> {
+        let is_reply = match self.target_type.as_deref() {
+            Some(target_type) => target_type.replace('-', "_").eq_ignore_ascii_case("reply"),
+            None => self.thread_id.is_some(),
+        };
+        if !is_reply {
+            return Ok(None);
+        }
+        if self.file.is_some()
+            || self.line.is_some()
+            || self.start_line.is_some()
+            || self.end_line.is_some()
+            || self.side.is_some()
+        {
+            return Err(reply_with_location_error());
+        }
+        self.thread_id
+            .clone()
+            .map(Some)
+            .ok_or_else(|| TuicrError::InvalidInput("target.thread_id is required".to_string()))
+    }
+
     fn into_comment_target(self) -> Result<CommentTarget> {
         let side = match self.side {
             Some(side) => parse_line_side(&side)?,
@@ -417,6 +533,26 @@ fn show_comments(session: &str, repo: &Path, out: &mut impl Write) -> Result<()>
     let session = store.get_review(&session_ref)?;
     let comments = collect_comments(&session);
     serde_json::to_writer_pretty(&mut *out, &comments)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Print the thread snapshot the TUI stored in the session. Active threads
+/// only, unless `all`.
+fn show_threads(session: &str, repo: &Path, all: bool, out: &mut impl Write) -> Result<()> {
+    let store = ReviewStore::new();
+    let session_ref = resolve_session_ref(&store, repo, session)?;
+    let session = store.get_review(&session_ref)?;
+    if session.remote_threads.is_empty() {
+        eprintln!("No remote threads in this session; open the PR in tuicr to load threads.");
+    }
+    let threads: Vec<_> = session
+        .remote_threads
+        .iter()
+        .filter(|thread| all || (!thread.is_resolved && !thread.is_outdated))
+        .map(|thread| ThreadOutput::new(thread, &session))
+        .collect();
+    serde_json::to_writer_pretty(&mut *out, &threads)?;
     writeln!(out)?;
     Ok(())
 }
@@ -554,7 +690,40 @@ fn collect_comments(session: &ReviewSession) -> Vec<CommentOutput> {
         }
     }
 
+    for comment in &session.reply_comments {
+        comments.push(reply_comment_output(comment));
+    }
+
     comments
+}
+
+fn reply_comment_output(comment: &Comment) -> CommentOutput {
+    match comment.reply_to.as_deref() {
+        Some(target) => CommentOutput::from_target(
+            &CommentTarget::Reply {
+                target: target.clone(),
+            },
+            comment,
+        ),
+        // A reply draft without its target cannot be placed; show it as a
+        // review-level reply so it stays visible and deletable.
+        None => CommentOutput::from_parts(
+            "review (reply)".to_string(),
+            None,
+            None,
+            None,
+            None,
+            comment,
+        ),
+    }
+}
+
+fn reply_location(target: &ReplyTarget) -> String {
+    match (&target.path, target.line) {
+        (Some(path), Some(line)) => format!("{path}:{line} (reply)"),
+        (Some(path), None) => format!("{path} (reply)"),
+        _ => "review (reply)".to_string(),
+    }
 }
 
 fn line_location(path: &str, start_line: u32, end_line: u32, side: Option<LineSide>) -> String {
@@ -572,7 +741,7 @@ fn line_location(path: &str, start_line: u32, end_line: u32, side: Option<LineSi
 fn target_location(target: &CommentTarget) -> String {
     match target {
         CommentTarget::Review => "review".to_string(),
-        CommentTarget::Reply { target } => format!("reply to {}", target.thread_id),
+        CommentTarget::Reply { target } => reply_location(target),
         CommentTarget::File { path } => path.display().to_string(),
         CommentTarget::Line { path, line, side } => {
             line_location(&path.to_string_lossy(), *line, *line, Some(*side))
@@ -641,6 +810,15 @@ struct CommentOutput {
     lifecycle_state: &'static str,
     created_at: String,
     content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to: Option<ReplyToOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReplyToOutput {
+    thread_id: String,
+    root_comment_id: Option<String>,
+    root_author: Option<String>,
 }
 
 impl CommentOutput {
@@ -694,6 +872,67 @@ impl CommentOutput {
             lifecycle_state: lifecycle_id(comment.lifecycle_state),
             created_at: comment.created_at.to_rfc3339(),
             content: comment.content.clone(),
+            reply_to: comment.reply_to.as_deref().map(|target| ReplyToOutput {
+                thread_id: target.thread_id.clone(),
+                root_comment_id: target.root_comment_id.clone(),
+                root_author: target.root_author.clone(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ThreadOutput {
+    thread_id: String,
+    root_comment_id: Option<String>,
+    path: String,
+    line: Option<u32>,
+    side: &'static str,
+    is_resolved: bool,
+    is_outdated: bool,
+    root_author: Option<String>,
+    comments: Vec<ThreadCommentOutput>,
+    /// Reply drafts already stored for this thread.
+    local_replies: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ThreadCommentOutput {
+    id: String,
+    author: Option<String>,
+    first_line: String,
+}
+
+impl ThreadOutput {
+    fn new(thread: &RemoteThreadRef, session: &ReviewSession) -> Self {
+        let root = thread.comments.first();
+        Self {
+            thread_id: thread.thread_id.clone(),
+            root_comment_id: root.map(|c| c.id.clone()),
+            path: thread.path.clone(),
+            line: thread.line,
+            side: side_id(Some(thread.side)).unwrap_or("new"),
+            is_resolved: thread.is_resolved,
+            is_outdated: thread.is_outdated,
+            root_author: root.and_then(|c| c.author.clone()),
+            comments: thread
+                .comments
+                .iter()
+                .map(|c| ThreadCommentOutput {
+                    id: c.id.clone(),
+                    author: c.author.clone(),
+                    first_line: c.first_line.clone(),
+                })
+                .collect(),
+            local_replies: session
+                .reply_comments
+                .iter()
+                .filter(|c| {
+                    c.reply_to
+                        .as_deref()
+                        .is_some_and(|target| target.thread_id == thread.thread_id)
+                })
+                .count(),
         }
     }
 }
@@ -766,6 +1005,7 @@ mod tests {
             line: None,
             end_line: None,
             side: LineSideArg::New,
+            reply_to: None,
             username: None,
             content: None,
         })
@@ -795,6 +1035,7 @@ mod tests {
             line: None,
             end_line: None,
             side: LineSideArg::New,
+            reply_to: None,
             username: None,
             content: None,
         })
@@ -1067,5 +1308,371 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(value["author"], "review-agent");
+    }
+
+    fn thread_ref(
+        thread_id: &str,
+        comment_ids: &[&str],
+        resolved: bool,
+        outdated: bool,
+    ) -> RemoteThreadRef {
+        use crate::model::remote_thread::RemoteCommentRef;
+
+        RemoteThreadRef {
+            thread_id: thread_id.to_string(),
+            path: "src/lib.rs".to_string(),
+            line: Some(7),
+            side: LineSide::New,
+            is_resolved: resolved,
+            is_outdated: outdated,
+            comments: comment_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| RemoteCommentRef {
+                    id: (*id).to_string(),
+                    author: Some(format!("user{i}")),
+                    first_line: format!("comment {id}"),
+                })
+                .collect(),
+        }
+    }
+
+    /// PR session whose snapshot holds one active thread (`PRRT_a`, comments
+    /// `C1` root and `C2` reply) and one resolved thread (`PRRT_b`).
+    fn pr_session_with_threads() -> ReviewSession {
+        use crate::forge::traits::{ForgeRepository, PrSessionKey};
+
+        let key = PrSessionKey::new(
+            ForgeRepository::github("github.com", "slatedb", "slatedb"),
+            1745,
+            "43e3566924690c06a45b2177b4dd2df59a0f09c6".to_string(),
+        );
+        let mut session = ReviewSession::new(
+            PathBuf::from("forge:github.com/slatedb/slatedb"),
+            key.head_sha.clone(),
+            Some("reviews".to_string()),
+            SessionDiffSource::PullRequest,
+        );
+        session.pr_session_key = Some(key);
+        session.replies_supported = true;
+        session.remote_threads = vec![
+            thread_ref("PRRT_a", &["C1", "C2"], false, false),
+            thread_ref("PRRT_b", &["C3"], true, false),
+        ];
+        session
+    }
+
+    fn reply_options(reply_to: &str) -> AddCommentOptions {
+        AddCommentOptions {
+            input: None,
+            comment_type: "none".to_string(),
+            file: None,
+            line: None,
+            end_line: None,
+            side: LineSideArg::New,
+            reply_to: Some(reply_to.to_string()),
+            username: None,
+            content: Some("done".to_string()),
+        }
+    }
+
+    /// Run the reply part of `review add` against an explicit store.
+    fn add_reply(store: &ReviewStore, session_ref: &SessionRef, id: &str) -> Result<Comment> {
+        let parts = build_add_request_parts(reply_options(id))?;
+        let session = store.get_review(session_ref)?;
+        let target = resolve_reply_target(&session, &parts.reply_to.unwrap())?;
+        store.add_comment(
+            session_ref,
+            AddCommentRequest {
+                target: CommentTarget::Reply { target },
+                content: parts.content,
+                comment_type: CommentType::from_id(&parts.comment_type),
+                author: "bot".to_string(),
+                commit_id: None,
+            },
+        )
+    }
+
+    #[test]
+    fn should_list_threads_from_snapshot() {
+        // given a PR session with an active and a resolved thread, and a draft
+        let temp = tempdir().unwrap();
+        let store = ReviewStore::with_reviews_dir(temp.path().join("reviews"));
+        let session_ref = store.save_review(&pr_session_with_threads()).unwrap();
+        add_reply(&store, &session_ref, "PRRT_a").unwrap();
+        let path = session_ref.path().display().to_string();
+
+        // when listing active threads
+        let mut out = Vec::new();
+        show_threads(&path, Path::new("."), false, &mut out).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+
+        // then only the active thread is printed, with its fields
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        assert_eq!(value[0]["thread_id"], "PRRT_a");
+        assert_eq!(value[0]["root_comment_id"], "C1");
+        assert_eq!(value[0]["root_author"], "user0");
+        assert_eq!(value[0]["path"], "src/lib.rs");
+        assert_eq!(value[0]["line"], 7);
+        assert_eq!(value[0]["side"], "new");
+        assert_eq!(value[0]["comments"][1]["id"], "C2");
+        assert_eq!(value[0]["comments"][1]["first_line"], "comment C2");
+        assert_eq!(value[0]["local_replies"], 1);
+
+        // and --all adds the resolved thread
+        let mut out = Vec::new();
+        show_threads(&path, Path::new("."), true, &mut out).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 2);
+        assert_eq!(value[1]["is_resolved"], true);
+        assert_eq!(value[1]["local_replies"], 0);
+    }
+
+    #[test]
+    fn should_print_empty_threads_for_local_session() {
+        // given a local session, which has no snapshot
+        let temp = tempdir().unwrap();
+        let store = ReviewStore::with_reviews_dir(temp.path().join("reviews"));
+        let session_ref = store
+            .save_review(&test_session(PathBuf::from("/tmp/repo")))
+            .unwrap();
+
+        // when
+        let mut out = Vec::new();
+        show_threads(
+            &session_ref.path().display().to_string(),
+            Path::new("."),
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        // then the output is an empty JSON array
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value, serde_json::json!([]));
+    }
+
+    #[test]
+    fn should_add_reply_by_thread_id() {
+        // given
+        let temp = tempdir().unwrap();
+        let store = ReviewStore::with_reviews_dir(temp.path().join("reviews"));
+        let session_ref = store.save_review(&pr_session_with_threads()).unwrap();
+
+        // when
+        let comment = add_reply(&store, &session_ref, "PRRT_a").unwrap();
+
+        // then the draft is stored as a reply, filled from the snapshot
+        let session = store.get_review(&session_ref).unwrap();
+        assert_eq!(session.reply_comments, vec![comment]);
+        assert!(session.review_comments.is_empty());
+        let target = session.reply_comments[0].reply_to.as_deref().unwrap();
+        assert_eq!(target.thread_id, "PRRT_a");
+        assert_eq!(target.root_comment_id.as_deref(), Some("C1"));
+        assert_eq!(target.path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(target.line, Some(7));
+        assert_eq!(target.side, Some(LineSide::New));
+        assert_eq!(target.root_author.as_deref(), Some("user0"));
+    }
+
+    #[test]
+    fn should_add_reply_by_reply_comment_id() {
+        // given
+        let temp = tempdir().unwrap();
+        let store = ReviewStore::with_reviews_dir(temp.path().join("reviews"));
+        let session_ref = store.save_review(&pr_session_with_threads()).unwrap();
+
+        // when the id names a reply (not the root) of the thread
+        add_reply(&store, &session_ref, "C2").unwrap();
+
+        // then it resolves to the thread and its root comment
+        let session = store.get_review(&session_ref).unwrap();
+        let target = session.reply_comments[0].reply_to.as_deref().unwrap();
+        assert_eq!(target.thread_id, "PRRT_a");
+        assert_eq!(target.root_comment_id.as_deref(), Some("C1"));
+    }
+
+    #[test]
+    fn should_reject_unknown_reply_target() {
+        // given
+        let temp = tempdir().unwrap();
+        let store = ReviewStore::with_reviews_dir(temp.path().join("reviews"));
+        let session_ref = store.save_review(&pr_session_with_threads()).unwrap();
+
+        // when
+        let err = add_reply(&store, &session_ref, "PRRT_nope").unwrap_err();
+
+        // then
+        let TuicrError::InvalidInput(message) = err else {
+            panic!("expected InvalidInput");
+        };
+        assert!(message.contains("PRRT_nope"), "got {message}");
+        assert!(message.contains("review threads"), "got {message}");
+        assert!(
+            store
+                .get_review(&session_ref)
+                .unwrap()
+                .reply_comments
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn should_reject_reply_in_local_session() {
+        let session = test_session(PathBuf::from("/tmp/repo"));
+        let err = resolve_reply_target(&session, "PRRT_a").unwrap_err();
+        assert!(
+            matches!(&err, TuicrError::InvalidInput(m) if m.contains("only in PR sessions")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn should_reject_reply_when_forge_does_not_support_replies() {
+        // given a snapshot written for a forge without reply support
+        let mut session = pr_session_with_threads();
+        session.replies_supported = false;
+
+        // when
+        let err = resolve_reply_target(&session, "PRRT_a").unwrap_err();
+
+        // then
+        assert!(
+            matches!(&err, TuicrError::InvalidInput(m) if m == "GitHub replies are not supported"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn should_accept_reply_to_resolved_thread() {
+        let session = pr_session_with_threads();
+        let target = resolve_reply_target(&session, "PRRT_b").unwrap();
+        assert_eq!(target.thread_id, "PRRT_b");
+    }
+
+    #[test]
+    fn should_build_reply_from_flat_and_nested_json() {
+        for input in [
+            r#"{"reply_to":"PRRT_a","content":"ok"}"#,
+            r#"{"target":{"type":"reply","thread_id":"PRRT_a"},"content":"ok"}"#,
+            r#"{"target":{"thread_id":"PRRT_a"},"content":"ok"}"#,
+        ] {
+            let mut options = reply_options("unused");
+            options.reply_to = None;
+            options.content = None;
+            options.input = Some(input.to_string());
+
+            let parts = build_add_request_parts(options).unwrap();
+
+            assert_eq!(parts.reply_to.as_deref(), Some("PRRT_a"), "input {input}");
+        }
+    }
+
+    #[test]
+    fn should_reject_reply_target_with_line_in_json() {
+        for input in [
+            r#"{"reply_to":"PRRT_a","file":"src/lib.rs","line":3,"content":"ok"}"#,
+            r#"{"reply_to":"PRRT_a","target":{"type":"review"},"content":"ok"}"#,
+            r#"{"target":{"type":"reply","thread_id":"PRRT_a","file":"src/lib.rs","line":3},"content":"ok"}"#,
+        ] {
+            let mut options = reply_options("unused");
+            options.reply_to = None;
+            options.content = None;
+            options.input = Some(input.to_string());
+
+            let err = build_add_request_parts(options).unwrap_err();
+
+            assert!(matches!(err, TuicrError::InvalidInput(_)), "input {input}");
+        }
+    }
+
+    #[test]
+    fn should_show_reply_to_in_comments_output() {
+        // given a line comment and a reply draft
+        let temp = tempdir().unwrap();
+        let store = ReviewStore::with_reviews_dir(temp.path().join("reviews"));
+        let mut session = pr_session_with_threads();
+        session.add_file(PathBuf::from("src/lib.rs"), FileStatus::Modified, 0);
+        let session_ref = store.save_review(&session).unwrap();
+        store
+            .add_comment(
+                &session_ref,
+                AddCommentRequest {
+                    target: CommentTarget::Line {
+                        path: PathBuf::from("src/lib.rs"),
+                        line: 3,
+                        side: LineSide::New,
+                    },
+                    content: "line".to_string(),
+                    comment_type: CommentType::None,
+                    author: "bot".to_string(),
+                    commit_id: None,
+                },
+            )
+            .unwrap();
+        let reply = add_reply(&store, &session_ref, "PRRT_a").unwrap();
+
+        // when
+        let comments = collect_comments(&store.get_review(&session_ref).unwrap());
+
+        // then the reply is listed after the line comment, with its target
+        assert_eq!(comments.len(), 2);
+        let value = serde_json::to_value(&comments).unwrap();
+        assert!(value[0].get("reply_to").is_none());
+        assert_eq!(value[1]["id"], reply.id);
+        assert_eq!(value[1]["location"], "src/lib.rs:7 (reply)");
+        assert_eq!(value[1]["path"], "src/lib.rs");
+        assert_eq!(value[1]["start_line"], 7);
+        assert_eq!(value[1]["reply_to"]["thread_id"], "PRRT_a");
+        assert_eq!(value[1]["reply_to"]["root_comment_id"], "C1");
+        assert_eq!(value[1]["reply_to"]["root_author"], "user0");
+    }
+
+    #[test]
+    fn should_label_review_level_reply_location() {
+        let target = ReplyTarget {
+            thread_id: "T".to_string(),
+            root_comment_id: None,
+            path: None,
+            line: None,
+            side: None,
+            root_author: None,
+        };
+        assert_eq!(reply_location(&target), "review (reply)");
+    }
+
+    #[test]
+    fn should_store_no_path_for_reply_to_review_level_thread() {
+        // given a review-level thread (no path, no line) in the snapshot
+        let mut session = pr_session_with_threads();
+        let mut general = thread_ref("NOTE_1", &["C9"], false, false);
+        general.path = String::new();
+        general.line = None;
+        session.remote_threads.push(general);
+
+        // when
+        let target = resolve_reply_target(&session, "NOTE_1").unwrap();
+
+        // then the reply is labeled as review-level
+        assert_eq!(target.path, None);
+        assert_eq!(reply_location(&target), "review (reply)");
+    }
+
+    #[test]
+    fn should_delete_reply_comment() {
+        // given a stored reply draft
+        let temp = tempdir().unwrap();
+        let store = ReviewStore::with_reviews_dir(temp.path().join("reviews"));
+        let session_ref = store.save_review(&pr_session_with_threads()).unwrap();
+        let reply = add_reply(&store, &session_ref, "PRRT_a").unwrap();
+
+        // when deleting it by id
+        let deleted = store.delete_comment(&session_ref, &reply.id).unwrap();
+
+        // then it is gone, and the snapshot is untouched
+        assert!(deleted);
+        let session = store.get_review(&session_ref).unwrap();
+        assert!(session.reply_comments.is_empty());
+        assert_eq!(session.remote_threads.len(), 2);
     }
 }

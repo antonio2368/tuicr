@@ -30,6 +30,7 @@ tuicr review list --repo slatedb/slatedb              # all sessions for a forge
 tuicr review list --all                               # every session across all repos
 tuicr review comments --session agavra/tuicr@main/worktree
 tuicr review comments --session gh:slatedb/slatedb/pr/1745
+tuicr review threads --session gh:slatedb/slatedb/pr/1745
 ```
 
 All `tuicr review` commands emit JSON by default. Timestamps are RFC3339 strings
@@ -92,6 +93,47 @@ Target flags:
 - use `--side old|new` for inline comments
 - use `--username <name>` to identify the comment author; otherwise tuicr uses
   the configured `username` or `"user"`
+
+## Reply to remote threads
+
+In a PR session, a comment can answer an existing review thread instead of
+starting a new one. The CLI never calls the forge. After each successful thread
+fetch the TUI stores a small snapshot of the threads (ids, anchors, authors, and
+the first line of each comment) in the session, and `threads` and `--reply-to`
+read it. So the PR must have been opened in tuicr at least once, and the
+snapshot is as new as the last successful fetch. A failed fetch keeps the
+previous snapshot.
+
+List the threads:
+
+```bash
+tuicr review threads --session gh:slatedb/slatedb/pr/1745
+tuicr review threads --session gh:slatedb/slatedb/pr/1745 --all
+```
+
+By default only active threads are printed (not resolved, not outdated). `--all`
+adds resolved and outdated threads. For a local session or an empty snapshot the
+output is `[]`, and a hint on stderr says to open the PR in tuicr.
+
+Reply to one:
+
+```bash
+tuicr review add --session gh:slatedb/slatedb/pr/1745 \
+  --reply-to PRRT_kwDOA1b2c3 \
+  --username "Codex" \
+  "Fixed in the next commit."
+```
+
+`--reply-to` takes a thread id, or the id of any comment in the thread (root or
+reply). It cannot be combined with `--target-file`, `--line`, `--end-line`, or
+`--side`. The reply is stored as a local draft and is posted with the review on
+submit. Replies to a resolved thread are accepted with a warning on stderr.
+
+`--reply-to` fails with an error when:
+
+- the id is not in the snapshot (run `tuicr review threads`);
+- the session is a local session (replies exist only in PR sessions);
+- the forge does not support thread replies yet (the snapshot records this).
 
 ## Delete and clear comments
 
@@ -169,6 +211,18 @@ Target types:
 - `file`
 - `line`
 - `line_range` or `range`
+- `reply`, with `thread_id`
+
+A reply can also use the flat form `{"reply_to": "<id>", "content": "..."}`,
+which is the same as `"target": {"type": "reply", "thread_id": "<id>"}`. A reply
+combined with `file`, `line`, `start_line`, `end_line`, or `side` is an error.
+
+```json
+{
+  "target": { "type": "reply", "thread_id": "PRRT_kwDOA1b2c3" },
+  "content": "Fixed in the next commit."
+}
+```
 
 ## Output
 
@@ -228,6 +282,55 @@ PR slug:
   }
 ]
 ```
+
+`threads` returns a JSON array. `thread_id` is the id for `--reply-to`;
+`local_replies` counts the reply drafts already stored for the thread:
+
+```json
+[
+  {
+    "thread_id": "PRRT_kwDOA1b2c3",
+    "root_comment_id": "PRRC_kwDOA1b2c4",
+    "path": "src/main.rs",
+    "line": 42,
+    "side": "new",
+    "is_resolved": false,
+    "is_outdated": false,
+    "root_author": "bob",
+    "comments": [
+      { "id": "PRRC_kwDOA1b2c4", "author": "bob", "first_line": "Can this be empty?" }
+    ],
+    "local_replies": 0
+  }
+]
+```
+
+A reply draft is listed by `comments` after the line comments. Its `location` is
+`path:N (reply)` (or `review (reply)` for a review-level thread), and it has an
+extra `reply_to` object. Other comments have no `reply_to` field.
+
+```json
+{
+  "id": "5d2f6a0e-8f5c-4c31-9a39-1d3c6e0b7a11",
+  "location": "src/main.rs:42 (reply)",
+  "path": "src/main.rs",
+  "start_line": 42,
+  "end_line": 42,
+  "side": "new",
+  "comment_type": "none",
+  "author": "Codex",
+  "lifecycle_state": "local_draft",
+  "created_at": "2026-05-22T17:25:00Z",
+  "content": "Fixed in the next commit.",
+  "reply_to": {
+    "thread_id": "PRRT_kwDOA1b2c3",
+    "root_comment_id": "PRRC_kwDOA1b2c4",
+    "root_author": "bob"
+  }
+}
+```
+
+`review delete --comment-id` works for reply drafts too.
 
 The `author` field is the username stored with the comment. It is present in
 the JSON emitted by both `review add` and `review comments`.
