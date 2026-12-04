@@ -151,6 +151,7 @@ Shown below the file tree when local comments or visible remote PR threads exist
 | `C` | Add file comment |
 | `<leader>c` | Add review comment |
 | `<leader>a` | Ask a pi session about the line under the cursor (see [Asking pi](#asking-pi)) |
+| `<leader>i` | Copy `Use tuicr <ID>.` (the ID in the header), to tell the agent which tuicr to use |
 | `v` / `V` | Enter visual mode for range comments |
 | `dd` | Delete comment or reply draft at cursor |
 | `i` | Edit comment or reply draft at cursor (vim: text cursor at start) |

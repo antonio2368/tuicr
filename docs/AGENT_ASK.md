@@ -42,7 +42,8 @@ existing files get small hooks only, so that upstream merges stay easy.
   file at exit (normal exit and panic hook / signal where tuicr already restores the terminal). tuicr has no
   signal handler, so a tuicr killed by a signal leaves its files: at start, remove `<pid>.json`/`<pid>.sock`
   of dead pids (and a name of a dead pid is free, see above).
-- The header shows the ID: ` tuicr dunlin `.
+- The header shows the ID: ` tuicr dunlin `. `<leader>i` copies `Use tuicr dunlin.` (like `<leader>wi` in
+  nvtour), so the user can tell the agent which tuicr to use; exit 3 of the CLI names this key.
 
 ## 3. The socket server
 

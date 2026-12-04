@@ -575,6 +575,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                format!("  {leader}i        "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Copy `Use tuicr <ID>.` to tell the agent which tuicr to use"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "  y/Y, dd   ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),

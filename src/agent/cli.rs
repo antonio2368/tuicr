@@ -50,6 +50,9 @@ impl ChoiceError {
                         entry.name, entry.cwd, entry.target
                     ));
                 }
+                out.push_str(
+                    "\nAsk the user for the ID (<leader>i in tuicr copies `Use tuicr <ID>.`).",
+                );
                 out
             }
         }

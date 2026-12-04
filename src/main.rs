@@ -715,6 +715,11 @@ fn main() -> anyhow::Result<()> {
                                 app.ask_at_cursor();
                                 continue;
                             }
+                            // `<leader>i` copies `Use tuicr <ID>.` for the agent.
+                            crossterm::event::KeyCode::Char('i') => {
+                                app.copy_agent_id();
+                                continue;
+                            }
                             _ => {}
                         }
                         // Otherwise fall through to normal handling

@@ -338,6 +338,7 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `e` | Open focused file in `$EDITOR` (in PR review: the PR's revision, as a read-only copy when the checkout differs) |
 | `y` | Copy review to clipboard (on an answer box from pi: copy the answer) |
 | `<leader>a` / `:ask` | Ask pi about the cursor line (this fork, needs the nvtour pi bridge); `:answers` lists the answers, `dd` on a box removes it |
+| `<leader>i` | Copy `Use tuicr <ID>.` to tell the agent which tuicr to use |
 | `:edit` | Open focused file in `$EDITOR` |
 | `:submit` | Push review to GitHub, GitLab, Gitea, Bitbucket, Azure DevOps, or Gerrit |
 | `:open-url` | Open the reviewed PR in the system browser |

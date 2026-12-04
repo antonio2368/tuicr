@@ -476,6 +476,20 @@ impl App {
         true
     }
 
+    /// `<leader>i`: copy `Use tuicr <ID>.`, so that the user can tell the
+    /// agent which tuicr to use (like `<leader>wi` in nvtour).
+    pub fn copy_agent_id(&mut self) {
+        let Some(name) = self.agent.name.clone() else {
+            self.set_warning("This tuicr has no ID (the agent socket is off)");
+            return;
+        };
+        let text = format!("Use tuicr {name}.");
+        match crate::output::copy_text_to_clipboard(&text) {
+            Ok(_) => self.set_message(format!("Copied: {text}")),
+            Err(e) => self.set_warning(format!("{e}")),
+        }
+    }
+
     /// `dd` on a box: remove the answer (an open question's connection is
     /// closed). Returns false when the cursor is not on a box.
     pub fn remove_agent_answer_at_cursor(&mut self) -> bool {
