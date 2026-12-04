@@ -18,6 +18,8 @@ mod hg;
 mod jj;
 pub mod pr_noop;
 pub mod pristine;
+pub(crate) mod stage_marks;
+pub mod stdin;
 pub(crate) mod traits;
 pub(crate) mod whitespace;
 
@@ -28,7 +30,7 @@ pub use jj::JjBackend;
 pub use pr_noop::PrNoopVcs;
 pub use traits::{
     ChangeKind, CommitInfo, DiffWhitespaceMode, ResolvedRevisionRange, RevisionDiffTarget,
-    VcsBackend, VcsChangeStatus, VcsInfo, WhitespaceAutoPolicy,
+    VcsBackend, VcsChangeStatus, VcsDiffOptions, VcsInfo, WhitespaceAutoPolicy,
 };
 
 use std::collections::HashMap;
@@ -65,10 +67,35 @@ pub(crate) fn container_file_paths(files: &[DiffFile], side: LineSide) -> Vec<Pa
         .collect()
 }
 
+/// Columns a tab occupies in diffs and comments. Terminals draw nothing for
+/// a raw `\t`, so every displayed tab is expanded to this many spaces.
+pub(crate) const TAB_WIDTH: usize = 4;
+
 /// Expand tabs to spaces in diff line content so highlighted spans line up
 /// with the displayed text in side-by-side and unified rendering.
 pub(crate) fn tabify(s: &str) -> String {
-    s.replace('\t', "    ")
+    s.replace('\t', &" ".repeat(TAB_WIDTH))
+}
+
+/// Split a raw commit message into its subject (the first line, `""` if there
+/// is none) and its body: the text after the subject and any blank separator
+/// lines, trailing whitespace trimmed, `None` when nothing is left. Every
+/// backend and forge shares this, so a commit reads the same wherever it is
+/// shown. Placeholders for an absent message belong to the callers.
+pub(crate) fn split_commit_message(message: &str) -> (&str, Option<String>) {
+    let mut lines = message.lines();
+    let subject = lines.next().unwrap_or("");
+    let mut lines = lines.skip_while(|line| line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return (subject, None);
+    };
+    let mut body = first.to_string();
+    for line in lines {
+        body.push('\n');
+        body.push_str(line);
+    }
+    body.truncate(body.trim_end().len());
+    (subject, Some(body))
 }
 
 /// Slice `[start_line, end_line]` (1-indexed, inclusive) into `DiffLine`s.
@@ -87,10 +114,11 @@ pub(crate) fn slice_context_lines(content: &str, start_line: u32, end_line: u32)
         result.push(DiffLine {
             origin: LineOrigin::Context,
             content: tabify(lines[idx]),
-            raw_content: (lines[idx].contains('\t')).then(|| lines[idx].to_string()),
             old_lineno: Some(line_num),
             new_lineno: Some(line_num),
+            raw_content: lines[idx].contains('\t').then(|| lines[idx].to_string()),
             highlighted_spans: None,
+            stage: None,
         });
     }
     result
@@ -98,7 +126,12 @@ pub(crate) fn slice_context_lines(content: &str, start_line: u32, end_line: u32)
 
 /// Read a file from the working tree, returning `None` on any IO error.
 pub(crate) fn read_workdir_file(root: &Path, rel: &Path) -> Option<String> {
-    std::fs::read_to_string(root.join(rel)).ok()
+    let path = root.join(rel);
+    // Untracked symlinks must not be followed out of the repository.
+    if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// Parse the output of a batched `hg cat` / `jj file show` invocation whose
@@ -329,28 +362,60 @@ fn apply_full_file_spans(
 /// Jujutsu is tried first because jj repos are Git-backed.
 pub fn detect_vcs(
     git_backend_preference: GitBackendPreference,
-    whitespace_mode: DiffWhitespaceMode,
+    options: VcsDiffOptions,
 ) -> Result<Box<dyn VcsBackend>> {
     // Try jj first since jj repos are Git-backed
-    if let Ok(backend) = JjBackend::discover(whitespace_mode.clone()) {
+    if let Ok(backend) = JjBackend::discover(options.whitespace_mode.clone()) {
         return Ok(Box::new(backend));
     }
 
     // Try git
-    if let Ok(backend) = GitBackend::discover(git_backend_preference, whitespace_mode.clone()) {
+    if let Ok(backend) = GitBackend::discover(git_backend_preference, options.clone()) {
         return Ok(Box::new(backend));
     }
 
     // Try hg
-    if let Ok(backend) = HgBackend::discover(whitespace_mode) {
+    if let Ok(backend) = HgBackend::discover(options.whitespace_mode) {
         return Ok(Box::new(backend));
     }
 
     Err(TuicrError::NotARepository)
 }
 
+/// Like `detect_vcs`, but discovers from `path` instead of the process's
+/// current directory.
+pub fn detect_vcs_in(
+    path: &Path,
+    git_backend_preference: GitBackendPreference,
+    options: VcsDiffOptions,
+) -> Result<Box<dyn VcsBackend>> {
+    if let Ok(backend) = JjBackend::discover_from(path, options.whitespace_mode.clone()) {
+        return Ok(Box::new(backend));
+    }
+    if let Ok(backend) = GitBackend::discover_from(path, git_backend_preference, options.clone()) {
+        return Ok(Box::new(backend));
+    }
+    if let Ok(backend) = HgBackend::discover_from(path, options.whitespace_mode) {
+        return Ok(Box::new(backend));
+    }
+    Err(TuicrError::NotARepository)
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn read_workdir_file_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "x\n").unwrap();
+        std::os::unix::fs::symlink("real.txt", dir.path().join("link.txt")).unwrap();
+        assert_eq!(
+            read_workdir_file(dir.path(), Path::new("real.txt")).as_deref(),
+            Some("x\n")
+        );
+        assert!(read_workdir_file(dir.path(), Path::new("link.txt")).is_none());
+    }
+
     use super::*;
     use crate::vcs::traits::VcsType;
     use std::path::PathBuf;
@@ -358,8 +423,7 @@ mod tests {
     #[test]
     fn exports_are_accessible() {
         // Verify that public types are properly exported
-        let _: fn(GitBackendPreference, DiffWhitespaceMode) -> Result<Box<dyn VcsBackend>> =
-            detect_vcs;
+        let _: fn(GitBackendPreference, VcsDiffOptions) -> Result<Box<dyn VcsBackend>> = detect_vcs;
 
         // VcsInfo can be constructed
         let info = VcsInfo {
@@ -389,7 +453,7 @@ mod tests {
         // Note: This test may pass or fail depending on where tests are run
         // In CI or outside a repo, it should fail with NotARepository
         // Inside the tuicr repo (which is git), it will succeed
-        let result = detect_vcs(GitBackendPreference::Libgit2, DiffWhitespaceMode::Normal);
+        let result = detect_vcs(GitBackendPreference::Libgit2, VcsDiffOptions::default());
 
         // We just verify the function runs without panic
         // The actual result depends on the environment
@@ -406,6 +470,69 @@ mod tests {
                 panic!("Unexpected error: {e:?}");
             }
         }
+    }
+
+    fn body_of(message: &str) -> Option<String> {
+        split_commit_message(message).1
+    }
+
+    #[test]
+    fn should_omit_commit_body_for_a_subject_only() {
+        // given / when / then
+        assert_eq!(body_of("Subject"), None);
+        assert_eq!(body_of("Subject\n\n \t\n"), None);
+    }
+
+    #[test]
+    fn should_preserve_paragraphs_inside_commit_body() {
+        // given
+        let message = "Subject\n\nFirst paragraph.\nContinued.\n\nSecond paragraph.";
+        // when
+        let body = body_of(message);
+        // then
+        assert_eq!(
+            body.as_deref(),
+            Some("First paragraph.\nContinued.\n\nSecond paragraph.")
+        );
+    }
+
+    #[test]
+    fn should_skip_multiple_blank_commit_message_separators() {
+        // given / when
+        let body = body_of("Subject\n\n \t\n\n  Indented body.");
+        // then
+        assert_eq!(body.as_deref(), Some("  Indented body."));
+    }
+
+    #[test]
+    fn should_trim_trailing_commit_body_whitespace() {
+        // given / when
+        let body = body_of("Subject\n\nBody. \t\n\n");
+        // then
+        assert_eq!(body.as_deref(), Some("Body."));
+    }
+
+    #[test]
+    fn should_normalize_crlf_commit_message_lines() {
+        // given / when
+        let body = body_of("Subject\r\n\r\nFirst.\r\n\r\nSecond.\r\n");
+        // then
+        assert_eq!(body.as_deref(), Some("First.\n\nSecond."));
+    }
+
+    #[test]
+    fn should_split_the_subject_from_the_message() {
+        // given / when / then
+        assert_eq!(split_commit_message(""), ("", None));
+        assert_eq!(split_commit_message("Subject"), ("Subject", None));
+        assert_eq!(
+            split_commit_message("Subject\r\n\r\nBody\r\n"),
+            ("Subject", Some("Body".to_string()))
+        );
+        assert_eq!(
+            split_commit_message("\nBody"),
+            ("", Some("Body".to_string()))
+        );
     }
 
     #[test]
@@ -434,18 +561,20 @@ mod tests {
                 DiffLine {
                     origin: LineOrigin::Deletion,
                     content: deleted_line.to_string(),
-                    raw_content: None,
                     old_lineno: Some(target_line),
                     new_lineno: None,
+                    raw_content: None,
                     highlighted_spans: None,
+                    stage: None,
                 },
                 DiffLine {
                     origin: LineOrigin::Addition,
                     content: added_line.to_string(),
-                    raw_content: None,
                     old_lineno: None,
                     new_lineno: Some(target_line),
+                    raw_content: None,
                     highlighted_spans: None,
+                    stage: None,
                 },
             ],
             old_start: target_line,
@@ -466,12 +595,18 @@ mod tests {
     }
 
     fn make_vue_file(idx: usize) -> (DiffFile, String, String) {
-        let old = "<template>\n  <div>{{ msg }}</div>\n</template>\n\n<script setup>\n\
-                   import { ref } from 'vue'\nconst msg = ref('hi')\nconst other = 1\n</script>\n";
-        let new = "<template>\n  <div>{{ msg }}</div>\n</template>\n\n<script setup>\n\
-                   import { ref } from 'vue'\nconst msg = ref('hello')\nconst other = 1\n</script>\n";
-        let file = vue_diff_file(idx, "const msg = ref('hi')", "const msg = ref('hello')", 7);
-        (file, old.to_string(), new.to_string())
+        let deleted = format!("const msg{idx} = ref('hi-{idx}')");
+        let added = format!("const msg{idx} = ref('hello-{idx}')");
+        let old = format!(
+            "<template>\n  <div>{{{{ msg{idx} }}}}</div>\n</template>\n\n<script setup>\n\
+             import {{ ref }} from 'vue'\n{deleted}\nconst other = 1\n</script>\n"
+        );
+        let new = format!(
+            "<template>\n  <div>{{{{ msg{idx} }}}}</div>\n</template>\n\n<script setup>\n\
+             import {{ ref }} from 'vue'\n{added}\nconst other = 1\n</script>\n"
+        );
+        let file = vue_diff_file(idx, &deleted, &added, 7);
+        (file, old, new)
     }
 
     fn highlight_n_vue_files(n: usize) -> Vec<DiffFile> {
@@ -638,19 +773,35 @@ mod tests {
         // Each file's highlighted spans must land on that file's hunk lines,
         // not a neighbour's. Distinguishable by line content.
         let files = highlight_n_vue_files(6);
+        assert_eq!(files.len(), 6);
         for (i, file) in files.iter().enumerate() {
             let path = file.new_path.as_ref().unwrap();
             assert_eq!(path.to_str().unwrap(), format!("Comp{i}.vue"));
+            let deleted = file
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .find(|l| l.origin == crate::model::diff_types::LineOrigin::Deletion)
+                .expect("deletion line");
+            let deleted_spans = deleted
+                .highlighted_spans
+                .as_ref()
+                .unwrap_or_else(|| panic!("file {i} deletion unhighlighted"));
+            let deleted_text: String = deleted_spans.iter().map(|(_, s)| s.as_str()).collect();
+            assert_eq!(deleted_text, format!("const msg{i} = ref('hi-{i}')"));
+
             let added = file
                 .hunks
                 .iter()
                 .flat_map(|h| &h.lines)
                 .find(|l| l.origin == crate::model::diff_types::LineOrigin::Addition)
                 .expect("addition line");
-            assert!(
-                added.highlighted_spans.is_some(),
-                "file {i} addition unhighlighted"
-            );
+            let added_spans = added
+                .highlighted_spans
+                .as_ref()
+                .unwrap_or_else(|| panic!("file {i} addition unhighlighted"));
+            let added_text: String = added_spans.iter().map(|(_, s)| s.as_str()).collect();
+            assert_eq!(added_text, format!("const msg{i} = ref('hello-{i}')"));
         }
     }
 }

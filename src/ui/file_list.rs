@@ -8,7 +8,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, FileTreeItem, FocusedPanel};
-use crate::ui::diff_view::apply_horizontal_scroll;
+use crate::ui::diff_view::scroll_spans_by_width;
 use crate::ui::styles;
 
 const EXPANDED_GLYPH: &str = "\u{25bc}"; // ▼
@@ -16,24 +16,17 @@ const COLLAPSED_GLYPH: &str = "\u{25b6}"; // ▶
 const REVIEWED_BOX: &str = "\u{25a3}"; // ▣
 const UNREVIEWED_BOX: &str = "\u{25a2}"; // ▢
 
-pub(super) fn render_file_list(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn render_file_list(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    visible_items: &[FileTreeItem],
+    lines: Vec<Line<'static>>,
+) {
     let focused = app.focused_panel == FocusedPanel::FileList;
 
-    let mut title = format!(
-        " Files \u{00b7} {}/{} ",
-        app.reviewed_count(),
-        app.file_count()
-    );
-    // A filter changes what the counts above mean, so say how much is hidden.
-    if app.file_filter_active() {
-        title.push_str(&format!(
-            "\u{00b7} {} of {} ",
-            app.file_count(),
-            app.unfiltered_file_count()
-        ));
-    }
     let mut block = Block::default()
-        .title(title)
+        .title(file_list_title(app))
         .borders(Borders::ALL)
         .style(styles::panel_style(&app.theme))
         .border_style(styles::border_style(&app.theme, focused));
@@ -47,34 +40,6 @@ pub(super) fn render_file_list(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let inner = block.inner(area);
     app.file_list_inner_area = Some(inner);
-    let visible_items = app.build_visible_items();
-
-    let max_content_width = visible_items
-        .iter()
-        .map(|item| match item {
-            FileTreeItem::Directory { label, depth, .. } => depth * 2 + 2 + label.width() + 1,
-            FileTreeItem::File { file_idx, depth } => {
-                let file = &app.diff_files[*file_idx];
-                let filename = file
-                    .display_path()
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("?");
-                depth * 2 + 4 + filename.width() + file_stat_width(file, app.show_file_line_stats)
-            }
-        })
-        .max()
-        .unwrap_or(0);
-
-    app.file_list_state.viewport_width = inner.width as usize;
-    app.file_list_state.viewport_height = inner.height as usize;
-    app.file_list_state.max_content_width = max_content_width;
-
-    let max_scroll_x = max_content_width.saturating_sub(inner.width as usize);
-    if app.file_list_state.scroll_x > max_scroll_x {
-        app.file_list_state.scroll_x = max_scroll_x;
-    }
-    let scroll_x = app.file_list_state.scroll_x;
 
     // When diff panel is focused, sync file list selection to current view
     // But preserve the current offset to not interfere with manual scrolling
@@ -96,10 +61,50 @@ pub(super) fn render_file_list(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    let items: Vec<ListItem> = visible_items
+    app.file_list_state.viewport_width = inner.width as usize;
+    app.file_list_state.viewport_height = inner.height as usize;
+    let max_content_width = lines.iter().map(Line::width).max().unwrap_or(0);
+    app.file_list_state.max_content_width = max_content_width;
+
+    let max_scroll_x = max_content_width.saturating_sub(inner.width as usize);
+    if app.file_list_state.scroll_x > max_scroll_x {
+        app.file_list_state.scroll_x = max_scroll_x;
+    }
+    let scroll_x = app.file_list_state.scroll_x;
+
+    let items: Vec<ListItem> = lines
+        .into_iter()
+        .map(|line| ListItem::new(scroll_spans_by_width(line, scroll_x)))
+        .collect();
+
+    // Full-row bg highlight on the selected row (no leading cursor glyph or
+    // underline modifier) — mirrors how the diff view highlights its cursor
+    // line.
+    let list = List::new(items)
+        .style(styles::panel_style(&app.theme))
+        .highlight_style(styles::selected_style(&app.theme))
+        .block(block);
+
+    frame.render_stateful_widget(list, area, &mut app.file_list_state.list_state);
+
+    // Park the terminal cursor at the end of the prompt buffer so typing has
+    // a visible insertion point.
+    if let Some(draft) = app.file_tree_draft() {
+        let prefix = PROMPT_PAD + 2 + draft.buffer.width() as u16;
+        frame.set_cursor_position(Position {
+            x: (area.x + prefix).min(area.x + area.width.saturating_sub(1)),
+            y: area.y + area.height.saturating_sub(1),
+        });
+    }
+}
+
+/// The visible tree rows as drawn, before horizontal scrolling. The layout
+/// builds them once per frame: it sizes the panel to them, then renders them.
+pub(super) fn file_tree_lines(app: &App, visible_items: &[FileTreeItem]) -> Vec<Line<'static>> {
+    visible_items
         .iter()
         .map(|item| {
-            let line = match item {
+            match item {
                 FileTreeItem::Directory {
                     label,
                     depth,
@@ -154,50 +159,26 @@ pub(super) fn render_file_list(frame: &mut Frame, app: &mut App, area: Rect) {
                                 styles::file_status_style(&app.theme, status),
                             ));
                         }
-                        spans.push(Span::raw(filename.to_string()));
+                        // Generated files read as dimmed so the tree shows
+                        // what is skippable at a glance. Deliberately not a
+                        // glyph: `▶` already means "collapsed directory" in
+                        // this panel, and the ▣/▢ checkbox stays about
+                        // reviewed state alone.
+                        if app.is_generated_file(path) {
+                            spans.push(Span::styled(
+                                filename.to_string(),
+                                styles::dim_style(&app.theme),
+                            ));
+                        } else {
+                            spans.push(Span::raw(filename.to_string()));
+                        }
                         spans.extend(file_stat_spans(file, &app.theme, app.show_file_line_stats));
                         Line::from(spans)
                     }
                 }
-            };
-
-            ListItem::new(if app.compact_folders {
-                scroll_compact_row(line, scroll_x)
-            } else {
-                apply_horizontal_scroll(line, scroll_x)
-            })
+            }
         })
-        .collect();
-
-    // Full-row bg highlight on the selected row (no leading cursor glyph or
-    // underline modifier) — mirrors how the diff view highlights its cursor
-    // line.
-    let list = List::new(items)
-        .style(styles::panel_style(&app.theme))
-        .highlight_style(styles::selected_style(&app.theme))
-        .block(block);
-
-    frame.render_stateful_widget(list, area, &mut app.file_list_state.list_state);
-
-    // Park the terminal cursor at the end of the prompt buffer so typing has
-    // a visible insertion point.
-    if let Some(draft) = app.file_tree_draft() {
-        let prefix = PROMPT_PAD + 2 + draft.buffer.width() as u16;
-        frame.set_cursor_position(Position {
-            x: (area.x + prefix).min(area.x + area.width.saturating_sub(1)),
-            y: area.y + area.height.saturating_sub(1),
-        });
-    }
-}
-
-/// Width of the GitHub-style ` +N -N` suffix for a normal file row.
-fn file_stat_width(file: &crate::model::DiffFile, show_file_line_stats: bool) -> usize {
-    if !show_file_line_stats || file.is_commit_message {
-        return 0;
-    }
-
-    let (additions, deletions) = file.stat();
-    format!(" +{additions} -{deletions}").width()
+        .collect()
 }
 
 /// Coloured GitHub-style line counts shown after a file name.
@@ -219,32 +200,37 @@ fn file_stat_spans(
     ]
 }
 
-/// Compact paths are measured in terminal columns; pan by the same unit,
-/// preserving grapheme clusters and padding a partially clipped wide glyph.
-fn scroll_compact_row(line: Line<'_>, mut columns: usize) -> Line<'_> {
-    if columns == 0 {
-        return line;
+/// Columns the file list needs to show its widest row (plus a column of
+/// breathing room), its title and its filter line unclipped, borders
+/// included. The layout caps this, so an open prompt asks for all it allows.
+pub(super) fn file_list_desired_width(app: &App, lines: &[Line]) -> u16 {
+    // The prompt is typed into the bottom border; give it all the room the
+    // layout allows rather than resizing the panel on every keystroke.
+    if app.file_tree_draft().is_some() {
+        return u16::MAX;
     }
-    let spans = line
-        .spans
-        .into_iter()
-        .map(|span| {
-            let mut text = String::new();
-            for grapheme in span.styled_graphemes(Style::default()) {
-                let width = grapheme.symbol.width();
-                if columns == 0 {
-                    text.push_str(grapheme.symbol);
-                } else if columns >= width {
-                    columns -= width;
-                } else {
-                    text.push_str(&" ".repeat(width - columns));
-                    columns = 0;
-                }
-            }
-            Span::styled(text, span.style)
-        })
-        .collect::<Vec<_>>();
-    Line::from(spans)
+    let rows = lines.iter().map(|line| line.width() + 1).max().unwrap_or(0);
+    let title = file_list_title(app).width();
+    let footer = filter_footer(app).map_or(0, |line| line.width());
+    u16::try_from(rows.max(title).max(footer) + 2).unwrap_or(u16::MAX)
+}
+
+fn file_list_title(app: &App) -> String {
+    let (reviewed, total) = app.review_progress();
+    let mut title = format!(" Files \u{00b7} {reviewed}/{total} ");
+    // A filter changes what the counts above mean, so say how much is hidden.
+    if app.file_filter_active() {
+        title.push_str(&format!(
+            "\u{00b7} {} of {} ",
+            app.file_count(),
+            app.unfiltered_file_count()
+        ));
+    }
+    let generated = app.generated_file_count();
+    if generated > 0 {
+        title.push_str(&format!("\u{00b7} {generated} generated "));
+    }
+    title
 }
 
 /// Leading `│` border plus one space before the prompt sigil.
@@ -410,12 +396,23 @@ mod tests {
     }
 
     fn draw(app: &mut App) -> Buffer {
-        let backend = TestBackend::new(120, 24);
+        draw_sized(app, 120, 24)
+    }
+
+    fn draw_sized(app: &mut App, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| crate::ui::render(frame, app))
             .expect("draw frame");
         terminal.backend().buffer().clone()
+    }
+
+    /// The file list alone, filling the frame.
+    fn render_alone(frame: &mut ratatui::Frame, app: &mut App) {
+        let items = app.build_visible_items();
+        let lines = super::file_tree_lines(app, &items);
+        super::render_file_list(frame, app, frame.area(), &items, lines);
     }
 
     fn buffer_text(buffer: &Buffer) -> String {
@@ -442,6 +439,7 @@ mod tests {
                     old_lineno: Some(1),
                     new_lineno: None,
                     highlighted_spans: None,
+                    stage: None,
                 },
                 DiffLine {
                     origin: LineOrigin::Addition,
@@ -450,6 +448,7 @@ mod tests {
                     old_lineno: None,
                     new_lineno: Some(1),
                     highlighted_spans: None,
+                    stage: None,
                 },
                 DiffLine {
                     origin: LineOrigin::Addition,
@@ -458,6 +457,7 @@ mod tests {
                     old_lineno: None,
                     new_lineno: Some(2),
                     highlighted_spans: None,
+                    stage: None,
                 },
             ],
             old_start: 1,
@@ -491,10 +491,10 @@ mod tests {
         use ratatui::text::Line;
         let line = Line::from("界e\u{301}/next");
         assert_eq!(
-            super::scroll_compact_row(line.clone(), 1).to_string(),
+            super::scroll_spans_by_width(line.clone(), 1).to_string(),
             " e\u{301}/next"
         );
-        assert_eq!(super::scroll_compact_row(line, 3).to_string(), "/next");
+        assert_eq!(super::scroll_spans_by_width(line, 3).to_string(), "/next");
     }
 
     #[test]
@@ -503,18 +503,48 @@ mod tests {
         app.compact_folders = true;
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         terminal
-            .draw(|frame| super::render_file_list(frame, &mut app, frame.area()))
+            .draw(|frame| render_alone(frame, &mut app))
             .unwrap();
         let text = buffer_text(terminal.backend().buffer());
         assert!(text.contains("▼ app/src/main/kotlin/"), "{text}");
         assert!(text.contains("│  ▢ M Editor.kt"), "{text}");
         app.collapse_all_dirs();
         terminal
-            .draw(|frame| super::render_file_list(frame, &mut app, frame.area()))
+            .draw(|frame| render_alone(frame, &mut app))
             .unwrap();
         let text = buffer_text(terminal.backend().buffer());
         assert!(text.contains("▶ app/src/main/kotlin/"), "{text}");
         assert!(!text.contains("Editor.kt"), "{text}");
+    }
+
+    #[test]
+    fn non_compact_horizontal_scroll_moves_every_row() {
+        let mut app = app_with(&["a/b/c/long_filename.rs"]);
+        app.compact_folders = false;
+        let mut terminal = Terminal::new(TestBackend::new(18, 8)).unwrap();
+        terminal
+            .draw(|frame| render_alone(frame, &mut app))
+            .unwrap();
+        app.file_list_state.scroll_x = 4;
+        terminal
+            .draw(|frame| render_alone(frame, &mut app))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("▼ c/"), "{text}");
+        assert!(text.contains("▢ M long"), "{text}");
+    }
+
+    #[test]
+    fn pristine_mode_width_excludes_the_status_badge() {
+        let mut app = app_with(&["file.rs"]);
+        app.is_pristine_mode = true;
+        // Without the ` +N -N` line counts (this fork), which add to the width.
+        app.show_file_line_stats = false;
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        terminal
+            .draw(|frame| render_alone(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.file_list_state.max_content_width, 9);
     }
 
     #[test]
@@ -524,7 +554,7 @@ mod tests {
         app.compact_folders = true;
         let mut terminal = Terminal::new(TestBackend::new(18, 8)).unwrap();
         terminal
-            .draw(|frame| super::render_file_list(frame, &mut app, frame.area()))
+            .draw(|frame| render_alone(frame, &mut app))
             .unwrap();
         assert_eq!(
             app.file_list_state.max_content_width,
@@ -532,7 +562,7 @@ mod tests {
         );
         app.file_list_state.scroll_x = usize::MAX;
         terminal
-            .draw(|frame| super::render_file_list(frame, &mut app, frame.area()))
+            .draw(|frame| render_alone(frame, &mut app))
             .unwrap();
         assert_eq!(
             app.file_list_state.scroll_x,
@@ -640,5 +670,86 @@ mod tests {
             !text.contains("reviewed hidden"),
             "default state should not advertise hiding, got:\n{text}"
         );
+    }
+
+    #[test]
+    fn should_size_the_file_list_to_its_widest_row_on_a_wide_terminal() {
+        let mut app = app_with(&["src/main.rs", "README.md"]);
+        // Without the ` +N -N` line counts (this fork), which add to the width.
+        app.show_file_line_stats = false;
+
+        let text = buffer_text(&draw_sized(&mut app, 200, 24));
+
+        let list = app.file_list_area.expect("file list rendered");
+        // Widest rows are `  ▢ M main.rs` and `▢ M README.md` (13 columns),
+        // plus one column of breathing room and both borders.
+        assert_eq!(list.width, 13 + 1 + 2, "{text}");
+        let diff = app.diff_area.expect("diff rendered");
+        assert_eq!(diff.x, list.x + list.width);
+        assert_eq!(list.width + diff.width, 200);
+        assert!(text.contains("Files · 0/2"), "{text}");
+    }
+
+    #[test]
+    fn should_not_reserve_badge_columns_in_pristine_mode() {
+        let mut app = app_with(&["a_long_file_name.rs"]);
+        app.is_pristine_mode = true;
+        // Without the ` +N -N` line counts (this fork), which add to the width.
+        app.show_file_line_stats = false;
+
+        let text = buffer_text(&draw_sized(&mut app, 200, 24));
+
+        // `▢ a_long_file_name.rs` (21 columns, no M/A/D badge), plus one
+        // column of breathing room and both borders.
+        let list = app.file_list_area.expect("file list rendered");
+        assert_eq!(list.width, 21 + 1 + 2, "{text}");
+    }
+
+    #[test]
+    fn should_widen_the_file_list_to_fit_its_title() {
+        let mut app = app_with(&["a.rs", "b.lock"]);
+        app.generated_files.insert(PathBuf::from("b.lock"));
+
+        let text = buffer_text(&draw_sized(&mut app, 200, 24));
+
+        // The generated count makes the title the widest thing in the panel;
+        // it ends one space before the corner.
+        assert!(text.contains(" generated ┐"), "{text}");
+    }
+
+    #[test]
+    fn should_cap_the_file_list_at_a_fifth_of_the_width() {
+        let mut app =
+            app_with(&["src/a_file_name_far_too_long_to_fit_in_a_fifth_of_the_screen.rs"]);
+
+        draw_sized(&mut app, 120, 24);
+
+        assert_eq!(app.file_list_area.expect("file list rendered").width, 24);
+    }
+
+    #[test]
+    fn should_give_an_open_tree_prompt_the_whole_cap() {
+        let mut app = app_with(&["src/main.rs"]);
+        app.begin_file_tree_prompt(FileTreePrompt::Include);
+
+        draw_sized(&mut app, 120, 24);
+
+        assert_eq!(app.file_list_area.expect("file list rendered").width, 24);
+    }
+
+    #[test]
+    fn should_widen_the_file_list_to_show_an_applied_filter() {
+        let mut app = app_with(&["src/main.rs", "src/lib.rs"]);
+        let pattern = r"^src/(main|lib|util)\.rs$";
+        app.begin_file_tree_prompt(FileTreePrompt::Include);
+        for ch in pattern.chars() {
+            app.file_tree_prompt_insert_char(ch);
+        }
+        app.commit_file_tree_prompt();
+
+        let text = buffer_text(&draw_sized(&mut app, 200, 24));
+
+        assert!(text.contains(&format!("i:{pattern}")), "{text}");
+        assert!(app.file_list_area.expect("file list rendered").width < 40);
     }
 }

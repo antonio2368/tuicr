@@ -17,12 +17,8 @@ impl App {
             let count = if let (DiffSource::PullRequest(pr), Some(backend)) =
                 (&self.diff_source, self.forge_backend.as_ref())
             {
-                let provider = ForgeContextProvider {
-                    forge: backend.as_ref(),
-                    repository: pr.key.repository.clone(),
-                    base_sha: pr.base_sha.clone(),
-                    head_sha: pr.key.head_sha.clone(),
-                };
+                let provider =
+                    ForgeContextProvider::for_pr(backend.as_ref(), &pr.key, pr.base_sha.clone());
                 provider
                     .file_line_count(old_path.as_ref(), new_path.as_ref(), status)
                     .ok()
@@ -47,56 +43,39 @@ impl App {
         if !self.eof_gap_enabled() {
             return;
         }
-
+        let eligible: Vec<usize> = (0..self.diff_files.len())
+            .filter(|&file_idx| {
+                let file = &self.diff_files[file_idx];
+                // A commit message is synthetic: no revision holds a file by
+                // its name, so counting its lines would only cost the forge a
+                // request in PR mode.
+                !file.is_commit_message
+                    && !file.hunks.is_empty()
+                    && file.status != FileStatus::Deleted
+            })
+            .collect();
         if let (DiffSource::PullRequest(pr), Some(backend)) =
             (&self.diff_source, self.forge_backend.as_ref())
-            && backend.supports_local_eof_gaps()
         {
-            let requests: Vec<_> = self
-                .diff_files
+            // One batched read: a PR can touch hundreds of files, and reading
+            // them one at a time held up the first frame.
+            let provider =
+                ForgeContextProvider::for_pr(backend.as_ref(), &pr.key, pr.base_sha.clone());
+            let files: Vec<_> = eligible
                 .iter()
-                .enumerate()
-                .filter(|(_, file)| !file.hunks.is_empty() && file.status != FileStatus::Deleted)
-                .filter_map(|(file_idx, file)| {
-                    let side =
-                        crate::forge::traits::ForgeFileLinesRequest::side_for_status(file.status);
-                    crate::forge::traits::ForgeFileLinesRequest::path_for_side(
-                        side,
-                        file.old_path.as_ref(),
-                        file.new_path.as_ref(),
-                    )
-                    .map(|path| {
-                        (
-                            file_idx,
-                            crate::forge::traits::ForgeFileLinesRequest {
-                                repository: pr.key.repository.clone(),
-                                base_sha: pr.base_sha.clone(),
-                                head_sha: pr.key.head_sha.clone(),
-                                path,
-                                status: file.status,
-                                side,
-                                start_line: 0,
-                                end_line: 0,
-                            },
-                        )
-                    })
+                .map(|&file_idx| {
+                    let file = &self.diff_files[file_idx];
+                    (file.old_path.as_ref(), file.new_path.as_ref(), file.status)
                 })
                 .collect();
-            let request_indexes: Vec<_> = requests.iter().map(|(idx, _)| *idx).collect();
-            let request_values = requests.into_iter().map(|(_, request)| request).collect();
-            if let Ok(counts) = backend.local_file_line_counts(request_values) {
-                for (file_idx, count) in request_indexes.into_iter().zip(counts) {
-                    if let Some(count) = count {
-                        self.file_line_count_cache.insert(file_idx, count);
-                    }
+            let counts = provider.file_line_counts(&files);
+            for (file_idx, count) in eligible.into_iter().zip(counts) {
+                if let Some(count) = count {
+                    self.file_line_count_cache.insert(file_idx, count);
                 }
             }
-            return;
-        }
-
-        for file_idx in 0..self.diff_files.len() {
-            let file = &self.diff_files[file_idx];
-            if !file.hunks.is_empty() && file.status != FileStatus::Deleted {
+        } else {
+            for file_idx in eligible {
                 self.ensure_file_line_count_cached(file_idx);
             }
         }
@@ -111,6 +90,13 @@ impl App {
         if self.file_line_count_cache.is_empty() {
             self.populate_file_line_count_cache();
         }
+        // Which files are code-generated has to be known before the walk
+        // below decides whose body to emit. Detection is hooked here rather
+        // than at each of the fifteen `self.diff_files = ...` assignments
+        // because every one of them rebuilds annotations afterwards, and a
+        // missed call site would desynchronize the annotations from the
+        // render. Repeat calls over an unchanged file set do no work.
+        self.detect_generated_files();
 
         self.line_annotations.clear();
         self.colored_hunks.clear();
@@ -134,18 +120,10 @@ impl App {
         // current inline selection are hidden. `None` => no selector, show all.
         let commit_set = self.selected_commit_set();
 
-        if let Some(info) = &self.pr_info {
-            let pr_line_count = crate::ui::pr_info_panel::build_pr_info_lines(
-                info,
-                crate::ui::pr_info_panel::pr_info_content_width(self.diff_state.viewport_width),
-                &self.theme,
-                self.render_markdown,
-            )
-            .len();
-            for line_idx in 0..pr_line_count {
-                self.line_annotations
-                    .push(AnnotatedLine::PrInfoLine { line_idx });
-            }
+        let pr_line_count = crate::ui::pr_info_panel::pr_info_render_height(self);
+        for line_idx in 0..pr_line_count {
+            self.line_annotations
+                .push(AnnotatedLine::PrInfoLine { line_idx });
         }
 
         // The review-comments header is omitted in single-file view and
@@ -249,10 +227,12 @@ impl App {
                     .push(AnnotatedLine::FileHeader { file_idx });
             }
 
-            // Reviewed files normally collapse to their header in continuous
-            // view. A summary jump can reveal its target file without clearing
-            // the persisted marker. Single-file view also shows reviewed file
-            // bodies, under a banner that needs a matching annotation row.
+            // Reviewed and generated files normally collapse to their header in
+            // continuous view, and `Space` can collapse or expand any file. A
+            // summary jump, `--line`, or a new comment reveals its target file
+            // without clearing the persisted marker. Single-file view also
+            // shows reviewed file bodies, under a banner that needs a matching
+            // annotation row.
             if self.should_collapse_file(file_idx) {
                 continue;
             }
@@ -278,7 +258,24 @@ impl App {
                 }
             }
 
-            // Answers from pi about the file as a whole.
+            // Remote threads anchored on a line that has no row in any hunk
+            // (e.g. a Gerrit comment on an unchanged line far from a change)
+            // would otherwise never render. Show them under the file header.
+            for thread_idx in self.remote_threads_outside_hunks(file) {
+                let thread = &self.forge_review_threads[thread_idx];
+                Self::push_remote_thread_annotations(
+                    &mut self.line_annotations,
+                    thread_idx,
+                    thread,
+                    reply_rows.get(&thread.id).map_or(&[][..], Vec::as_slice),
+                    &self.theme,
+                    self.diff_state.viewport_width.saturating_sub(1),
+                    self.render_markdown,
+                );
+            }
+
+            // Answers from pi about the file as a whole, after the file
+            // comments and the threads outside hunks.
             if let Some(answers) = file_answers {
                 crate::agent::answer_box::push_answer_annotations(
                     &mut self.line_annotations,
@@ -616,40 +613,23 @@ impl App {
             })
     }
 
-    /// `(path, line, side)` of every diff line a remote thread can render
-    /// after, in the current view mode and under the file-tree filters. Mirrors
-    /// the call sites of `push_remote_threads`: side-by-side only anchors the
-    /// old side on deletions. Collapsed files and single-file view do not
-    /// matter here, because the thread (and its drafts) reappear with the file.
-    fn anchorable_thread_keys(&self) -> HashSet<(String, u32, LineSide)> {
-        let mut keys = HashSet::new();
-        for file in &self.diff_files {
-            if !self.file_passes_filter(file) {
-                continue;
-            }
-            let path = file.display_path().to_string_lossy().into_owned();
-            for hunk in &file.hunks {
-                for line in &hunk.lines {
-                    let old = line.old_lineno.map(|n| (n, LineSide::Old));
-                    let new = line.new_lineno.map(|n| (n, LineSide::New));
-                    let anchors = match (self.diff_view_mode, line.origin) {
-                        (DiffViewMode::Unified, _) => [old, new],
-                        (DiffViewMode::SideBySide, LineOrigin::Deletion) => [old, None],
-                        (DiffViewMode::SideBySide, _) => [None, new],
-                    };
-                    for (n, side) in anchors.into_iter().flatten() {
-                        keys.insert((path.clone(), n, side));
-                    }
-                }
-            }
-        }
-        keys
+    /// Display paths of the files under the file-tree filters. Every
+    /// line-anchored thread on one of them renders: on its hunk row, or under
+    /// the file header when no hunk row has its line
+    /// (`remote_threads_outside_hunks`). Collapsed files and single-file view
+    /// do not matter here, because the thread (and its drafts) reappear with
+    /// the file.
+    fn thread_file_paths(&self) -> HashSet<String> {
+        self.diff_files
+            .iter()
+            .filter(|file| self.file_passes_filter(file))
+            .map(|file| file.display_path().to_string_lossy().into_owned())
+            .collect()
     }
 
     /// Join reply drafts to threads by thread id. Drafts whose thread is
     /// shown go to `reply_drafts_by_thread`; the rest are orphans. A thread is
-    /// shown when it is loaded and either review-level or anchored on a line
-    /// of a displayed hunk.
+    /// shown when it is loaded and either review-level or on a displayed file.
     fn refresh_reply_draft_index(&mut self) {
         self.reply_drafts_by_thread.clear();
         self.orphan_reply_indices.clear();
@@ -667,18 +647,13 @@ impl App {
                 None => orphans.push(idx),
             }
         }
-        let anchorable = self.anchorable_thread_keys();
+        let file_paths = self.thread_file_paths();
         by_thread.retain(|thread_id, indices| {
             let shown = self
                 .forge_review_threads
                 .iter()
                 .find(|thread| &thread.id == thread_id)
-                .is_some_and(|thread| match thread.line {
-                    None => true,
-                    Some(line) => {
-                        anchorable.contains(&(thread.path.clone(), line, thread.side.line_side()))
-                    }
-                });
+                .is_some_and(|thread| thread.line.is_none() || file_paths.contains(&thread.path));
             if !shown {
                 orphans.extend(indices.iter().copied());
             }
@@ -772,6 +747,46 @@ impl App {
         }
 
         RemoteThreadIndex { by_file }
+    }
+
+    /// Indices into `forge_review_threads` of the visible line-anchored threads
+    /// on `file` whose anchor has no row in any hunk under the current view
+    /// mode. Forges such as Gerrit accept comments on any line of the file, so
+    /// a thread can land on an unchanged line outside every hunk; with no row
+    /// to attach to it would never render. These threads render under the
+    /// file header instead (their box is labelled with the line), mirroring
+    /// how review-level threads render away from any diff row.
+    ///
+    /// The anchor rules must match the per-row lookups in
+    /// `build_unified_diff_annotations` / `build_side_by_side_annotations` and
+    /// both renderers, so a thread renders exactly once: both views anchor
+    /// old-side threads on every row with an old line number.
+    ///
+    /// Visibility is `thread_render_decision`, so a thread with a local reply
+    /// draft shows here also under `:comments hide`, as on a hunk row.
+    pub(crate) fn remote_threads_outside_hunks(&self, file: &DiffFile) -> Vec<usize> {
+        use crate::forge::remote_comments::RemoteCommentSide;
+        if self.forge_review_threads.is_empty() {
+            return Vec::new();
+        }
+        let path = file.display_path().to_string_lossy();
+        let has_row = |line: u32, side: RemoteCommentSide| {
+            file.hunks
+                .iter()
+                .flat_map(|hunk| hunk.lines.iter())
+                .any(|diff_line| match side {
+                    RemoteCommentSide::Right => diff_line.new_lineno == Some(line),
+                    RemoteCommentSide::Left => diff_line.old_lineno == Some(line),
+                })
+        };
+        self.forge_review_threads
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| thread.path == *path)
+            .filter(|(_, thread)| self.thread_render_decision(thread).is_some())
+            .filter(|(_, thread)| thread.line.is_some_and(|line| !has_row(line, thread.side)))
+            .map(|(thread_idx, _)| thread_idx)
+            .collect()
     }
 
     /// Push one annotation for every rendered row in a remote thread, retaining
@@ -968,30 +983,35 @@ impl App {
                         new_lineno: diff_line.new_lineno,
                     });
 
-                    Self::push_comments(
-                        annotations,
-                        file_idx,
-                        diff_line.new_lineno,
-                        line_comments,
-                        LineSide::New,
-                        viewport_width,
-                        commit_set,
-                        theme,
-                        render_markdown,
-                    );
-                    if let Some(new_ln) = diff_line.new_lineno {
-                        Self::push_remote_threads(
+                    for (line_no, side) in [
+                        (diff_line.old_lineno, LineSide::Old),
+                        (diff_line.new_lineno, LineSide::New),
+                    ] {
+                        Self::push_comments(
                             annotations,
-                            remote_threads,
-                            remote_index,
-                            reply_rows,
-                            path,
-                            new_ln,
-                            LineSide::New,
-                            theme,
+                            file_idx,
+                            line_no,
+                            line_comments,
+                            side,
                             viewport_width,
+                            commit_set,
+                            theme,
                             render_markdown,
                         );
+                        if let Some(ln) = line_no {
+                            Self::push_remote_threads(
+                                annotations,
+                                remote_threads,
+                                remote_index,
+                                reply_rows,
+                                path,
+                                ln,
+                                side,
+                                theme,
+                                viewport_width,
+                                render_markdown,
+                            );
+                        }
                     }
                     if let Some(answers) = answers {
                         crate::agent::answer_box::push_answer_annotations(

@@ -12,8 +12,8 @@ use crate::agent::place::PlaceKind;
 use crate::agent::place::tests::app_with_lines;
 use crate::app::AnnotatedLine;
 use crate::handler::{
-    handle_ask_bridge_picker_action, handle_ask_prompt_action, handle_command_action,
-    handle_visual_action,
+    dispatch_action, handle_ask_bridge_picker_action, handle_ask_prompt_action,
+    handle_command_action,
 };
 use crate::input::Action;
 
@@ -444,7 +444,8 @@ fn visual_a_takes_the_selection_and_ends_visual_mode() {
     app.diff_state.cursor_line = diff_row(&app, 3);
     app.extend_visual_to_cursor();
 
-    handle_visual_action(&mut app, Action::AskAgent);
+    // `AskAgent` is mode independent: it reads the visual selection.
+    dispatch_action(&mut app, Action::AskAgent);
     assert_eq!(app.input_mode, InputMode::AskPrompt);
     assert!(app.visual_selection.is_none(), "visual mode ended");
     let pending = app.agent.pending_ask.as_ref().unwrap();

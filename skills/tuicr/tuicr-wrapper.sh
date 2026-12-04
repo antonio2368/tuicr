@@ -76,11 +76,14 @@ check_repo() {
 }
 
 check_tuicr_running() {
-  # Check if tuicr is already running in any tmux pane
-  if tmux list-panes -a -F '#{pane_current_command}' 2>/dev/null | grep -q '^tuicr$'; then
-    return 0  # tuicr is running
+  # Only the caller's window counts: the new pane would open there, while a
+  # tuicr in another window belongs to another agent session and can stay
+  # open alongside this one.
+  local caller_pane="${TMUX_PANE:-}"
+  if [[ -z "$caller_pane" ]]; then
+    caller_pane=$(tmux display-message -p '#{pane_id}')
   fi
-  return 1
+  tmux list-panes -t "$caller_pane" -F '#{pane_current_command}' 2>/dev/null | grep -q '^tuicr$'
 }
 
 launch_tuicr_pane() {
@@ -129,8 +132,10 @@ launch_tuicr_pane() {
   local use_stdout=false
 
   if tuicr_stdout_supported; then
-    output_file=$(mktemp /tmp/tuicr-output.XXXXXX)
-    tuicr_cmd="$tuicr_cmd --stdout > '$output_file'"
+    output_file=$(mktemp "${TMPDIR:-/tmp}/tuicr-output.XXXXXX")
+    local quoted_output
+    printf -v quoted_output '%q' "$output_file"
+    tuicr_cmd="$tuicr_cmd --stdout > $quoted_output"
     use_stdout=true
     log_info "Using --stdout mode (output will be captured)"
   else
@@ -139,9 +144,15 @@ launch_tuicr_pane() {
 
   # Create the split pane with tuicr, signal when done
   # Use -d to not switch, -P to print pane info so we can capture the ID
+  #
+  # The pane starts in $target_dir via -c, so the directory never enters a
+  # shell string. The command goes to tmux as separate arguments, which tmux
+  # runs directly instead of handing one string to its default-shell (often
+  # /bin/sh or fish). That matters because $tuicr_cmd carries bash's printf %q
+  # quoting, which can emit $'...' forms only bash parses safely.
   local new_pane_id
   new_pane_id=$(tmux split-window -d -P -F '#{pane_id}' -t "$caller_pane" "${split_args[@]}" \
-    "cd '$target_dir' && $tuicr_cmd; tmux wait-for -S '$wait_channel'")
+    bash -c "$tuicr_cmd; tmux wait-for -S '$wait_channel'")
 
   # Focus the new pane only when the caller already has focus in its window.
   # If the human is working in another pane, leave them alone — they will
@@ -200,12 +211,9 @@ main() {
     exit 1
   fi
 
-  # Check if tuicr is already running
-  if check_tuicr_running; then
-    log_warn "tuicr is already running in another pane"
-    log_info "Switch to it with Ctrl-b + arrow keys"
-    exit 0
-  fi
+  # Wait for a tuicr that is already open in this window, or this launch
+  # would end with exit 0 and no review
+  tuicr_wait_for_running check_tuicr_running
 
   # Launch tuicr in a split pane
   launch_tuicr_pane "$target_dir" "${TUICR_PASSTHROUGH_ARGS[@]+"${TUICR_PASSTHROUGH_ARGS[@]}"}"

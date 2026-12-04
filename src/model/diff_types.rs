@@ -70,21 +70,28 @@ pub enum LineOrigin {
     Deletion,
 }
 
+/// Whether a changed line is in the Git index. See `crate::vcs::stage_marks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageState {
+    Staged,
+    Unstaged,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiffLine {
     pub origin: LineOrigin,
     /// Display content. Tabs are expanded so rendered and highlighted spans align.
     pub content: String,
-    /// Source content when it differs from [`Self::content`].
-    ///
-    /// Keeping this optional avoids duplicating the common case while allowing
-    /// source-derived features, such as suggestions, to retain literal tabs.
+    /// Original source when display text differs (for example, expanded tabs).
+    /// Source-derived features, such as suggestions, use it to keep literal tabs.
     pub raw_content: Option<String>,
     pub old_lineno: Option<u32>,
     pub new_lineno: Option<u32>,
     /// Optional syntax-highlighted spans for this line
     /// If None, use the default diff coloring
     pub highlighted_spans: Option<Vec<(Style, String)>>,
+    /// Set on changed lines of a Git staged-plus-unstaged review, else `None`.
+    pub stage: Option<StageState>,
 }
 
 impl DiffLine {
@@ -131,6 +138,12 @@ impl DiffHunk {
 }
 
 impl DiffFile {
+    /// Synthetic path keyed by short id so different commits' messages have
+    /// distinct session keys and exported comments identify their commit.
+    pub fn commit_message_path(short_id: &str) -> PathBuf {
+        PathBuf::from(format!("Commit Message ({short_id})"))
+    }
+
     /// Stable key for a reviewed hunk.
     ///
     /// Unique hunk content ignores hunk header line numbers so unrelated

@@ -470,9 +470,8 @@ impl App {
             self.set_message("The answer has no text yet");
             return true;
         }
-        match crate::output::copy_text_to_clipboard(&text) {
-            Ok(true) => self.set_message("Answer copied to clipboard (via terminal)"),
-            Ok(false) => self.set_message("Answer copied to clipboard"),
+        match self.copy_to_clipboard(&text) {
+            Ok(copy) => self.set_copy_status(&copy, copy.message("Answer")),
             Err(e) => self.set_warning(format!("{e}")),
         }
         true
@@ -486,10 +485,23 @@ impl App {
             return;
         };
         let text = format!("Use tuicr {name}.");
-        match crate::output::copy_text_to_clipboard(&text) {
-            Ok(_) => self.set_message(format!("Copied: {text}")),
+        match self.copy_to_clipboard(&text) {
+            Ok(copy) => self.set_copy_status(&copy, format!("Copied: {text}")),
             Err(e) => self.set_warning(format!("{e}")),
         }
+    }
+
+    /// Copy through the configured `clipboard_command` and `clipboard`
+    /// method order, like the other copies of the TUI.
+    fn copy_to_clipboard(
+        &self,
+        text: &str,
+    ) -> crate::error::Result<crate::output::markdown::ClipboardCopy> {
+        crate::output::copy_text_to_clipboard_with(
+            text,
+            self.clipboard_override.as_deref(),
+            self.clipboard_command.as_deref(),
+        )
     }
 
     /// `dd` on a box: remove the answer (an open question's connection is

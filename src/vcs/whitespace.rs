@@ -155,10 +155,11 @@ mod tests {
             lines: vec![DiffLine {
                 origin: LineOrigin::Addition,
                 content: content.to_string(),
-                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(new_start),
+                raw_content: None,
                 highlighted_spans: None,
+                stage: None,
             }],
             old_start,
             old_count: 1,

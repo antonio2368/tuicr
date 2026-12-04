@@ -75,7 +75,7 @@ line (overview, file tree focus with no file, commit selector, a modal).
   "comment": {"type": "ISSUE", "author": null, "text": "..."} | null,     // local comment under the cursor
   "thread": {"id": "...", "author": "bob", "path": "...", "line": 12, "text": "first comment + replies"} | null,
   "source": {"kind": "unstaged" | "staged" | "staged_and_unstaged" | "working_tree" | "commits"
-                     | "working_tree_and_commits" | "pr",
+                     | "working_tree_and_commits" | "pr" | "piped",
              "commits": ["sha", ...],          // the selected commits, newest first (commit range, PR subset)
              "pr": {"slug", "url", "number", "title", "base_sha", "head_sha"} | null},
   "checkout": "/abs/path" | null
@@ -137,8 +137,10 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
 
 ## 5. Ask
 
-- **Keys:** `<leader>a` in normal mode (diff focus): the cursor place. `a` in visual mode: the selection
-  (visual mode ends). `:ask <question>` asks at once about the cursor place; `:ask` alone opens the prompt.
+- **Keys:** `<leader>a` in normal mode, in every pane (a `Normal` keymap binding): with diff focus (or the
+  comment list) the cursor place; in the file tree on a file, the file only (`start`/`end` null); on a
+  directory or in the commit selector there is no place (the message below). `a` in visual mode: the
+  selection (visual mode ends). `:ask <question>` asks at once about the cursor place; `:ask` alone opens the prompt.
   The place is taken when the key is pressed, before the prompt.
 - **Prompt:** a one-line text input in the command line, like `/` search: `ask vega: ` + the text. `Enter`
   sends, `Esc` cancels, an empty text cancels. No place (not on a diff line): message `ask: put the cursor

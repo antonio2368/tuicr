@@ -52,6 +52,7 @@ fn line(origin: LineOrigin, text: &str, old: Option<u32>, new: Option<u32>) -> D
         old_lineno: old,
         new_lineno: new,
         highlighted_spans: None,
+        stage: None,
     }
 }
 
@@ -295,6 +296,7 @@ fn thread(line: u32) -> RemoteReviewThread {
                 created_at: None,
                 in_reply_to: None,
                 url: String::new(),
+                is_draft: false,
             },
             RemoteReviewComment {
                 id: "C2".to_string(),
@@ -303,6 +305,7 @@ fn thread(line: u32) -> RemoteReviewThread {
                 created_at: None,
                 in_reply_to: Some("C1".to_string()),
                 url: String::new(),
+                is_draft: false,
             },
         ],
     }

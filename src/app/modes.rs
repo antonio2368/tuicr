@@ -1,4 +1,5 @@
 use super::*;
+use crate::input::KeyContext;
 
 impl App {
     pub fn set_message(&mut self, msg: impl Into<String>) {
@@ -7,6 +8,19 @@ impl App {
 
     pub fn set_warning(&mut self, msg: impl Into<String>) {
         self.set_message_inner(msg, MessageType::Warning, Some(MESSAGE_TTL_WARNING));
+    }
+
+    /// Show `success` after a copy, or a warning when `clipboard_command`
+    /// failed and another method copied the text instead.
+    pub(crate) fn set_copy_status(
+        &mut self,
+        copy: &crate::output::markdown::ClipboardCopy,
+        success: impl Into<String>,
+    ) {
+        match &copy.fallback_warning {
+            Some(warning) => self.set_warning(warning.clone()),
+            None => self.set_message(success),
+        }
     }
 
     pub fn set_error(&mut self, msg: impl Into<String>) {
@@ -51,6 +65,19 @@ impl App {
             self.message = None;
         }
         expired
+    }
+
+    /// Ask for the next frame to repaint every cell. ratatui only writes the
+    /// cells that differ from its last frame, so this is what fixes a screen
+    /// the terminal has garbled behind tuicr's back.
+    pub fn request_full_redraw(&mut self) {
+        self.full_redraw_pending = true;
+    }
+
+    /// Returns `true`, once, if a full redraw was requested since the last
+    /// call. The main loop calls this before each draw.
+    pub fn take_full_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.full_redraw_pending)
     }
 
     pub fn enter_command_mode(&mut self) {
@@ -141,12 +168,47 @@ impl App {
         self.help_state.scroll_offset = max_offset;
     }
 
+    /// The keymap context for the current state, or `None` while a text
+    /// input (the `:` line, a search, a filter, the comment box) owns the
+    /// keyboard.
+    pub fn key_context(&self) -> Option<KeyContext> {
+        Some(match self.input_mode {
+            InputMode::Command | InputMode::Search | InputMode::Comment | InputMode::AskPrompt => {
+                return None;
+            }
+            InputMode::Normal if self.file_tree_prompt_editing() => return None,
+            InputMode::CommitSelect if self.pr_filter_editing() => return None,
+            InputMode::ThemePicker if self.theme_picker_filtering() => return None,
+            InputMode::FilePicker if self.file_picker_filtering() => return None,
+            InputMode::Normal => match self.focused_panel {
+                FocusedPanel::Diff => KeyContext::Diff,
+                FocusedPanel::FileList => KeyContext::FileTree,
+                FocusedPanel::Comments => KeyContext::Comments,
+                FocusedPanel::CommitSelector => KeyContext::Commits,
+            },
+            InputMode::VisualSelect => KeyContext::Visual,
+            InputMode::Summary => KeyContext::Summary,
+            InputMode::Help => KeyContext::Help,
+            InputMode::MessageDetails => KeyContext::Messages,
+            InputMode::Confirm => KeyContext::Confirm,
+            InputMode::SubmitResolver => KeyContext::SubmitResolver,
+            InputMode::SubmitConfirm => KeyContext::SubmitConfirm,
+            InputMode::SubmitActionPicker => KeyContext::SubmitPicker,
+            InputMode::CommitSelect => KeyContext::Targets,
+            InputMode::ThemePicker => KeyContext::ThemePicker,
+            InputMode::FilePicker => KeyContext::FilePicker,
+            InputMode::AskBridgePicker => KeyContext::AskPicker,
+            InputMode::Answers => KeyContext::Answers,
+        })
+    }
+
     pub fn enter_summary_mode(&mut self) {
         self.input_mode = InputMode::Summary;
         self.summary_state.selected_comment = 0;
         self.summary_state.scroll_offset = 0;
         self.summary_state.comment_ranges.clear();
         self.summary_state.targets.clear();
+        self.summary_state.comment_ids.clear();
         self.summary_state.selection_needs_scroll = true;
     }
 
@@ -154,6 +216,7 @@ impl App {
         self.input_mode = InputMode::Normal;
         self.summary_state.comment_ranges.clear();
         self.summary_state.targets.clear();
+        self.summary_state.comment_ids.clear();
         self.summary_state.selection_needs_scroll = false;
     }
 
@@ -161,14 +224,17 @@ impl App {
         &mut self,
         comment_ranges: Vec<(usize, usize)>,
         targets: Vec<Option<SummaryCommentTarget>>,
+        comment_ids: Vec<String>,
         total_lines: usize,
         viewport_height: usize,
     ) {
         debug_assert_eq!(comment_ranges.len(), targets.len());
+        debug_assert_eq!(comment_ranges.len(), comment_ids.len());
         let layout_changed = self.summary_state.comment_ranges != comment_ranges
             || self.summary_state.viewport_height != viewport_height;
         self.summary_state.comment_ranges = comment_ranges;
         self.summary_state.targets = targets;
+        self.summary_state.comment_ids = comment_ids;
         self.summary_state.total_lines = total_lines;
         self.summary_state.viewport_height = viewport_height;
 
@@ -350,5 +416,6 @@ impl App {
             .pending_confirm
             .map_or(InputMode::Normal, ConfirmAction::return_mode);
         self.pending_confirm = None;
+        self.pending_draft_delete = None;
     }
 }

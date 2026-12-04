@@ -205,6 +205,7 @@ pub fn target_text(app: &App) -> String {
             format!("{} and working tree", commits_text(ids))
         }
         DiffSource::PullRequest(pr) => format!("PR {}", Slug::from(&pr.key)),
+        DiffSource::Piped => "piped diff".to_string(),
     }
 }
 
@@ -230,6 +231,7 @@ pub fn mode_name(app: &App) -> &'static str {
         InputMode::SubmitConfirm => "submit confirm",
         InputMode::SubmitActionPicker => "submit picker",
         InputMode::ThemePicker => "theme picker",
+        InputMode::FilePicker => "file picker",
         InputMode::AskPrompt => "ask",
         InputMode::AskBridgePicker => "ask picker",
         InputMode::Answers => "answers",
@@ -433,6 +435,8 @@ fn source(app: &App) -> PlaceSource {
         DiffSource::Staged => simple_source("staged"),
         DiffSource::Unstaged => simple_source("unstaged"),
         DiffSource::StagedAndUnstaged => simple_source("staged_and_unstaged"),
+        // A snapshot from stdin: no commits.
+        DiffSource::Piped => simple_source("piped"),
         DiffSource::CommitRange(ids) => PlaceSource {
             kind: "commits".to_string(),
             commits: selected.unwrap_or_else(|| newest_first(ids)),

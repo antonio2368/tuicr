@@ -32,6 +32,7 @@ fn thread(id: &str, author: &str, body: &str, resolved: bool) -> RemoteReviewThr
             created_at: None,
             in_reply_to: None,
             url: "https://example.com/c".to_string(),
+            is_draft: false,
         }],
     }
 }
@@ -304,6 +305,28 @@ fn should_show_thread_with_draft_when_filter_hides_resolved() {
 }
 
 #[test]
+fn should_count_thread_with_draft_on_collapsed_file_header() {
+    // given a resolved thread, hidden by `:comments unresolved`, on a
+    // collapsed file
+    let mut app = app_with_thread(DiffViewMode::Unified);
+    app.forge_review_threads = vec![thread("PRRT_1", "alice", "root remark", true)];
+    app.diff_state.current_file_idx = 0;
+    app.diff_state.cursor_line = app.calculate_file_scroll_offset(0);
+    assert!(app.toggle_file_collapse());
+    assert_eq!(app.collapsed_file_comment_count(0), 0);
+    // when a reply draft to it exists, the thread renders once expanded
+    app.session
+        .reply_comments
+        .push(reply_draft("PRRT_1", "still here"));
+    app.rebuild_annotations();
+    // then the collapsed header counts it, also under `:comments hide`
+    assert_eq!(app.collapsed_file_comment_count(0), 1);
+    app.session.remote_comments_visibility = PrCommentsVisibility::Hide;
+    app.rebuild_annotations();
+    assert_eq!(app.collapsed_file_comment_count(0), 1);
+}
+
+#[test]
 fn should_render_orphan_reply_in_review_section() {
     for mode in both_modes() {
         // given a draft to a thread that is not loaded
@@ -341,37 +364,48 @@ fn should_render_orphan_reply_in_review_section() {
 }
 
 #[test]
-fn should_make_draft_an_orphan_when_thread_line_is_not_in_a_displayed_hunk() {
-    // given a thread on a line that no hunk shows
-    let mut app = app_with_thread(DiffViewMode::Unified);
-    app.forge_review_threads[0].line = Some(500);
-    app.session
-        .reply_comments
-        .push(reply_draft("PRRT_1", "far away"));
-    // when
-    app.rebuild_annotations();
-    // then the draft is shown standalone, and not in the (unrendered) thread
-    assert_eq!(app.orphan_reply_indices, vec![0]);
-    assert!(app.reply_drafts_by_thread.is_empty());
+fn should_keep_draft_in_thread_shown_under_the_file_header() {
+    for mode in both_modes() {
+        // given a thread on a line that no hunk shows: it renders under the
+        // file header (`remote_threads_outside_hunks`)
+        let mut app = app_with_thread(mode);
+        app.forge_review_threads[0].line = Some(500);
+        app.session
+            .reply_comments
+            .push(reply_draft("PRRT_1", "far away"));
+        // when
+        app.rebuild_annotations();
+        // then the draft stays in that thread, also in the render
+        assert!(app.orphan_reply_indices.is_empty(), "{mode:?}");
+        assert!(
+            app.reply_drafts_by_thread.contains_key("PRRT_1"),
+            "{mode:?}"
+        );
+        assert_eq!(app.total_lines(), app.line_annotations.len(), "{mode:?}");
+        let rows = render_rows(&mut app);
+        assert!(
+            !rows.iter().any(|row| row.contains("thread not shown")),
+            "{mode:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("far away")), "{mode:?}");
+    }
 }
 
 #[test]
-fn should_keep_old_side_context_thread_draft_in_thread_only_in_unified_view() {
-    // given an old-side thread on a context line, which side-by-side view does
-    // not anchor
-    let mut app = app_with_thread(DiffViewMode::Unified);
-    app.forge_review_threads[0].line = Some(10);
-    app.forge_review_threads[0].side = RemoteCommentSide::Left;
-    app.session
-        .reply_comments
-        .push(reply_draft("PRRT_1", "left side"));
-    // when/then unified shows it in the thread
-    app.rebuild_annotations();
-    assert!(app.orphan_reply_indices.is_empty());
-    // and side-by-side falls back to the standalone box
-    app.diff_view_mode = DiffViewMode::SideBySide;
-    app.rebuild_annotations();
-    assert_eq!(app.orphan_reply_indices, vec![0]);
+fn should_keep_old_side_context_thread_draft_in_thread_in_both_views() {
+    for mode in both_modes() {
+        // given an old-side thread on a context line, which both views anchor
+        let mut app = app_with_thread(mode);
+        app.forge_review_threads[0].line = Some(10);
+        app.forge_review_threads[0].side = RemoteCommentSide::Left;
+        app.session
+            .reply_comments
+            .push(reply_draft("PRRT_1", "left side"));
+        // when/then the draft is shown in the thread
+        app.rebuild_annotations();
+        assert!(app.orphan_reply_indices.is_empty(), "{mode:?}");
+        assert_eq!(app.total_lines(), app.line_annotations.len(), "{mode:?}");
+    }
 }
 
 #[test]

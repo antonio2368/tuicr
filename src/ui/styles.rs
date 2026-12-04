@@ -40,6 +40,22 @@ pub fn diff_syntax_bg(theme: &Theme, origin: LineOrigin) -> Option<Color> {
     }
 }
 
+/// Style of the change bar (`▌`) and the gap after it. A syntax-colored line
+/// sits on `syntax_add_bg`/`syntax_del_bg`, so its bar does too and the row
+/// keeps one background; an uncolored line keeps `diff_add_bg`/`diff_del_bg`.
+pub fn diff_marker_style(theme: &Theme, origin: LineOrigin, highlighted: bool) -> Style {
+    let style = match origin {
+        LineOrigin::Addition => diff_add_style(theme),
+        LineOrigin::Deletion => diff_del_style(theme),
+        LineOrigin::Context => return diff_context_style(theme),
+    };
+    if highlighted {
+        patch_highlighted_span_bg(style, theme, origin)
+    } else {
+        style
+    }
+}
+
 /// Apply `diff_syntax_bg` to `style`, leaving it untouched when there is no
 /// live override for `origin` (context lines).
 pub fn patch_highlighted_span_bg(style: Style, theme: &Theme, origin: LineOrigin) -> Style {
@@ -48,6 +64,30 @@ pub fn patch_highlighted_span_bg(style: Style, theme: &Theme, origin: LineOrigin
         None => style,
     }
 }
+
+/// Style patched over the changed words of a paired deletion/addition line:
+/// the line's background pushed toward its diff foreground, so it stays in
+/// the same hue but stands out. `highlighted` selects the syntax background
+/// the line is drawn on. Themes using named terminal colors can't be blended
+/// and get reversed video instead.
+pub fn word_emphasis_style(theme: &Theme, origin: LineOrigin, highlighted: bool) -> Style {
+    let (line_bg, accent) = match (origin, highlighted) {
+        (LineOrigin::Addition, true) => (theme.syntax_add_bg, theme.diff_add),
+        (LineOrigin::Addition, false) => (theme.diff_add_bg, theme.diff_add),
+        (LineOrigin::Deletion, true) => (theme.syntax_del_bg, theme.diff_del),
+        (LineOrigin::Deletion, false) => (theme.diff_del_bg, theme.diff_del),
+        (LineOrigin::Context, _) => return Style::default(),
+    };
+    match (line_bg, accent) {
+        (Color::Rgb(..), Color::Rgb(..)) => {
+            Style::default().bg(crate::theme::blend(line_bg, accent, WORD_EMPHASIS_PERCENT))
+        }
+        _ => Style::default().add_modifier(Modifier::REVERSED),
+    }
+}
+
+/// How far `word_emphasis_style` moves the background toward the foreground.
+const WORD_EMPHASIS_PERCENT: u8 = 30;
 
 pub fn expanded_context_style(theme: &Theme) -> Style {
     Style::default().fg(theme.expanded_context_fg)
@@ -185,21 +225,14 @@ pub fn author_accent(viewer: &str, author: &str) -> Option<Color> {
     }
 }
 
-/// Border style for a comment box, tinted by author when the comment is not
-/// from the current viewer. Falls back to the neutral header style otherwise.
-pub fn comment_border_style_for_author(theme: &Theme, viewer: &str, author: &str) -> Style {
-    match author_accent(viewer, author) {
-        Some(color) => Style::default().fg(color).add_modifier(Modifier::BOLD),
-        None => file_header_style(theme),
-    }
-}
-
 pub fn visual_selection_style(theme: &Theme) -> Style {
     Style::default().bg(theme.bg_highlight)
 }
 
 pub fn search_match_style(theme: &Theme) -> Style {
-    Style::default().bg(theme.search_match_bg)
+    Style::default()
+        .bg(theme.search_match_bg)
+        .remove_modifier(Modifier::REVERSED)
 }
 
 pub fn help_indicator_style(theme: &Theme) -> Style {
@@ -223,6 +256,75 @@ pub fn pseudo_commit_tag_style(theme: &Theme) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A syntax-colored line's change bar takes the syntax background; an
+    /// uncolored line's keeps the plain diff background.
+    #[test]
+    fn diff_marker_style_follows_the_line_background() {
+        let theme = Theme::catppuccin_macchiato();
+
+        let colored = diff_marker_style(&theme, LineOrigin::Addition, true);
+        assert_eq!(colored.bg, Some(theme.syntax_add_bg));
+        assert_eq!(colored.fg, Some(theme.diff_add));
+        assert_eq!(
+            diff_marker_style(&theme, LineOrigin::Deletion, true).bg,
+            Some(theme.syntax_del_bg)
+        );
+        assert_eq!(
+            diff_marker_style(&theme, LineOrigin::Addition, false),
+            diff_add_style(&theme)
+        );
+        assert_eq!(
+            diff_marker_style(&theme, LineOrigin::Context, true),
+            diff_context_style(&theme)
+        );
+    }
+    /// Changed words sit on the line's own background pushed toward its diff
+    /// color, so syntax colors stay on the text.
+    #[test]
+    fn word_emphasis_blends_the_line_background_toward_the_diff_color() {
+        let theme = Theme::catppuccin_macchiato();
+
+        assert_eq!(
+            word_emphasis_style(&theme, LineOrigin::Addition, true).bg,
+            Some(crate::theme::blend(theme.syntax_add_bg, theme.diff_add, 30))
+        );
+        assert_eq!(
+            word_emphasis_style(&theme, LineOrigin::Deletion, false).bg,
+            Some(crate::theme::blend(theme.diff_del_bg, theme.diff_del, 30))
+        );
+        assert_eq!(
+            word_emphasis_style(&theme, LineOrigin::Addition, true).fg,
+            None
+        );
+        assert_eq!(
+            word_emphasis_style(&theme, LineOrigin::Context, true),
+            Style::default()
+        );
+        let mut named = Theme::dark();
+        named.diff_add = Color::Green;
+        assert!(
+            word_emphasis_style(&named, LineOrigin::Addition, false)
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn search_match_clears_reversed_word_emphasis() {
+        let mut named = Theme::dark();
+        named.diff_add = Color::Green;
+        let emphasized =
+            diff_add_style(&named).patch(word_emphasis_style(&named, LineOrigin::Addition, false));
+        assert!(emphasized.add_modifier.contains(Modifier::REVERSED));
+
+        let matched = emphasized.patch(search_match_style(&named));
+        assert_eq!(matched.bg, Some(named.search_match_bg));
+        assert!(
+            !matched.add_modifier.contains(Modifier::REVERSED),
+            "search highlight should clear REVERSED from word-diff emphasis"
+        );
+    }
 
     #[test]
     fn selection_marker_changes_only_marker_foregrounds() {

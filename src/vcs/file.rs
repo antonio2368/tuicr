@@ -8,7 +8,7 @@ use crate::model::{DiffFile, DiffHunk, DiffLine, FileStatus, LineOrigin};
 use crate::syntax::SyntaxHighlighter;
 
 use super::traits::{VcsBackend, VcsInfo, VcsType};
-use crate::vcs::slice_context_lines;
+use crate::vcs::{enhance_with_full_file_highlight, slice_context_lines};
 
 /// A backend for reviewing files outside of a VCS repository (`--file`)
 /// and for the whole-repo `--all-files` mode.
@@ -134,14 +134,16 @@ impl FileBackend {
     pub fn new_pristine(paths: Vec<PathBuf>, root: PathBuf) -> Result<Self> {
         let mut files: Vec<(PathBuf, u64)> = Vec::with_capacity(paths.len());
         for path in paths {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
             if is_probably_binary(&path) {
                 continue;
             }
-            let size = match std::fs::metadata(&path) {
-                Ok(meta) => meta.len(),
-                Err(_) => continue,
-            };
-            files.push((path, size));
+            files.push((path, metadata.len()));
         }
 
         if files.is_empty() {
@@ -166,10 +168,17 @@ impl FileBackend {
 
     fn build_diff_file_for_path(
         &self,
-        _highlighter: &SyntaxHighlighter,
+        highlighter: &SyntaxHighlighter,
         abs_path: &Path,
-        file_size: u64,
+        discovered_size: u64,
     ) -> Option<DiffFile> {
+        // The file may have grown or shrunk since discovery (`:e` reuses this
+        // backend), so the ceiling applies to the size now; the cached one is
+        // only a fallback when the stat fails.
+        let file_size = std::fs::metadata(abs_path)
+            .map(|m| m.len())
+            .unwrap_or(discovered_size);
+
         // Binary check first so a too-large binary is skipped (not surfaced
         // as a misleading is_too_large text placeholder), and so single-file
         // mode (which never went through `collect_text_files`) is also guarded.
@@ -227,10 +236,11 @@ impl FileBackend {
             diff_lines.push(DiffLine {
                 origin: render_origin,
                 content: content.clone(),
-                raw_content: (lines[i] != content.as_str()).then(|| lines[i].to_string()),
                 old_lineno,
                 new_lineno: Some(line_num),
+                raw_content: lines[i].contains('\t').then(|| lines[i].to_string()),
                 highlighted_spans: None,
+                stage: None,
             });
         }
 
@@ -262,7 +272,7 @@ impl FileBackend {
 
         let hunks = vec![hunk];
         let content_hash = DiffFile::compute_content_hash(&hunks);
-        Some(DiffFile {
+        let mut file = DiffFile {
             old_path: None,
             new_path: Some(rel_path),
             status: file_status,
@@ -271,7 +281,38 @@ impl FileBackend {
             is_too_large: false,
             is_commit_message: false,
             content_hash,
-        })
+        };
+        // Render-time coloring skips container grammars (Vue, Svelte, ...),
+        // so color them here from the content already read.
+        enhance_with_full_file_highlight(
+            std::slice::from_mut(&mut file),
+            highlighter,
+            |_| None,
+            |_| Some(content.clone()),
+        );
+        Some(file)
+    }
+}
+
+impl FileBackend {
+    /// Resolve `file_path` under `root_path` without following symlinks and
+    /// ensuring the canonical target remains inside `root_path`.
+    fn resolve_confined_file(&self, file_path: &Path) -> Option<PathBuf> {
+        let joined = self.info.root_path.join(file_path);
+        if !std::fs::symlink_metadata(&joined)
+            .ok()?
+            .file_type()
+            .is_file()
+        {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(&joined).ok()?;
+        let canonical_root = std::fs::canonicalize(&self.info.root_path)
+            .unwrap_or_else(|_| self.info.root_path.clone());
+        if !canonical.starts_with(&canonical_root) {
+            return None;
+        }
+        Some(canonical)
     }
 }
 
@@ -306,22 +347,9 @@ impl VcsBackend for FileBackend {
             return Ok(Vec::new());
         }
 
-        // Canonicalize the joined path and confine it to root_path.
-        // Without this guard a malformed session pointing at `../../etc/passwd`
-        // (or a renamed repo where a stored path now escapes the new root)
-        // could read arbitrary files. Pristine mode is multi-file, so the
-        // attack surface is genuinely larger here than in single-file mode.
-        let joined = self.info.root_path.join(file_path);
-        let canonical = match std::fs::canonicalize(&joined) {
-            Ok(p) => p,
-            Err(_) => return Ok(Vec::new()),
+        let Some(canonical) = self.resolve_confined_file(file_path) else {
+            return Ok(Vec::new());
         };
-        if !canonical.starts_with(&self.info.root_path) {
-            return Ok(Vec::new());
-        }
-        if !canonical.is_file() {
-            return Ok(Vec::new());
-        }
 
         let content = std::fs::read_to_string(&canonical)?;
         Ok(slice_context_lines(&content, start_line, end_line))
@@ -333,8 +361,13 @@ impl VcsBackend for FileBackend {
         _file_status: FileStatus,
         _ref_commit: Option<&str>,
     ) -> Result<u32> {
-        let abs_path = self.info.root_path.join(file_path);
-        let content = std::fs::read_to_string(&abs_path)?;
+        let Some(canonical) = self.resolve_confined_file(file_path) else {
+            return Err(TuicrError::VcsCommand(format!(
+                "failed to read {} from the working tree",
+                file_path.to_string_lossy()
+            )));
+        };
+        let content = std::fs::read_to_string(&canonical)?;
         Ok(content.lines().count() as u32)
     }
 }
@@ -389,6 +422,54 @@ mod tests {
 
     fn highlighter() -> SyntaxHighlighter {
         SyntaxHighlighter::default()
+    }
+
+    #[test]
+    fn container_grammar_file_is_colored_in_single_file_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("App.vue");
+        fs::write(
+            &path,
+            "<template>\n  <p>hi</p>\n</template>\n<script>\nexport default { name: 'a' }\n</script>\n",
+        )
+        .unwrap();
+
+        let backend = FileBackend::new(path.to_str().unwrap()).unwrap();
+        let diffs = backend.get_working_tree_diff(&highlighter()).unwrap();
+
+        assert!(
+            diffs[0].hunks[0]
+                .lines
+                .iter()
+                .all(|l| l.highlighted_spans.is_some())
+        );
+    }
+
+    #[test]
+    fn file_that_grew_past_the_ceiling_after_discovery_is_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grow.txt");
+        fs::write(&path, "small\n").unwrap();
+        let backend = FileBackend::new(path.to_str().unwrap()).unwrap();
+
+        fs::write(&path, "x\n".repeat(MAX_FILE_BYTES as usize / 2 + 1)).unwrap();
+        let diffs = backend.get_working_tree_diff(&highlighter()).unwrap();
+
+        assert!(diffs[0].is_too_large);
+    }
+
+    #[test]
+    fn file_that_shrank_below_the_ceiling_after_discovery_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shrink.txt");
+        fs::write(&path, "x".repeat(MAX_FILE_BYTES as usize + 1)).unwrap();
+        let backend = FileBackend::new(path.to_str().unwrap()).unwrap();
+
+        fs::write(&path, "short\n").unwrap();
+        let diffs = backend.get_working_tree_diff(&highlighter()).unwrap();
+
+        assert!(!diffs[0].is_too_large);
+        assert_eq!(diffs[0].hunks[0].lines.len(), 1);
     }
 
     #[test]
@@ -648,6 +729,54 @@ mod tests {
             lines.is_empty(),
             "fetch_context_lines must not read files outside the configured root"
         );
+        assert!(
+            backend
+                .file_line_count(Path::new("../secret.txt"), FileStatus::Modified, None)
+                .is_err(),
+            "file_line_count must not read files outside the configured root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pristine_rejects_symlinks_in_context_and_line_count() {
+        use crate::model::FileStatus;
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().unwrap();
+        let outer_canon = outer.path().canonicalize().unwrap();
+        let secret = outer_canon.join("secret.txt");
+        fs::write(&secret, "TOP_SECRET\nline 2\n").unwrap();
+
+        let repo = outer_canon.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let kept = repo.join("kept.txt");
+        fs::write(&kept, "ok\n").unwrap();
+        let internal_link = repo.join("link_inside.txt");
+        symlink(&kept, &internal_link).unwrap();
+        let external_link = repo.join("link_outside.txt");
+        symlink(&secret, &external_link).unwrap();
+
+        let backend = FileBackend::new_pristine(vec![kept], repo).unwrap();
+        assert!(
+            backend
+                .fetch_context_lines(
+                    Path::new("link_inside.txt"),
+                    FileStatus::Modified,
+                    None,
+                    1,
+                    1
+                )
+                .unwrap()
+                .is_empty(),
+            "fetch_context_lines must not follow symlinks"
+        );
+        assert!(
+            backend
+                .file_line_count(Path::new("link_outside.txt"), FileStatus::Modified, None)
+                .is_err(),
+            "file_line_count must not follow symlinks"
+        );
     }
 
     // ---------- Property test for is_probably_binary ----------
@@ -660,7 +789,7 @@ mod tests {
             let text = dir.path().join(format!("text-{trial}.bin"));
             fs::write(&text, vec![b'a'; trial]).unwrap();
             assert!(
-                !is_probably_binary(&text) || trial == 0 && text.metadata().unwrap().len() == 0,
+                !is_probably_binary(&text),
                 "no-null content of length {trial} must be classified text (got binary)"
             );
         }

@@ -1,30 +1,51 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
-use crate::app::{
-    App, DiffSource, ExpandDirection, FocusedPanel, GAP_EXPAND_BATCH, GapId, InputMode,
-};
-use crate::model::{DiffLine, FileStatus, LineOrigin, LineRange, LineSide};
+use crate::app::{App, FocusedPanel, InputMode};
+use crate::model::{DiffLine, LineOrigin, LineRange, LineSide};
 use crate::theme::Theme;
 use crate::ui::comment_panel;
 use crate::ui::diff_view::{
+    FileBody, append_eof_gap, append_file_preamble, append_gap_and_hunk_header,
     apply_horizontal_scroll, comment_box_row, comment_type_presentation, cursor_indicator,
-    cursor_indicator_spaced, diff_stat_title, hunk_header_text_and_style,
-    paint_cursor_line_highlight, paint_visual_selection_overlay, populate_row_to_annotation,
-    render_expander_line, render_hidden_lines, scroll_comment_input_into_view, skip_comment_box,
+    diff_stat_title, line_number_cell, paint_cursor_line_highlight, paint_visual_selection_overlay,
+    populate_row_to_annotation, scroll_comment_input_into_view, skip_comment_box, stage_cell,
 };
 use crate::ui::styles;
 use crate::ui::text_utils::{
     apply_search_highlight_pairs, apply_search_highlight_spans, apply_search_highlight_text,
-    truncate_or_pad, truncate_or_pad_pairs_by_chars, truncate_or_pad_spans, wrap_spans,
+    apply_word_emphasis_pairs, truncate_or_pad_spans, wrap_spans,
 };
-use crate::vcs::git::calculate_gap;
+use crate::word_diff::ChangedRanges;
+
+/// Changed-word ranges of one line, from `App::hunk_word_ranges`.
+type Changed<'a> = Option<&'a [std::ops::Range<usize>]>;
+
+/// Patch the word-diff emphasis over a line's styled pairs, before search
+/// highlighting so a search match still wins where they overlap.
+fn emphasize_changed(
+    theme: &Theme,
+    dl: &DiffLine,
+    origin: LineOrigin,
+    pairs: Vec<(Style, String)>,
+    changed: Changed,
+) -> Vec<(Style, String)> {
+    match changed {
+        Some(ranges) => apply_word_emphasis_pairs(
+            pairs,
+            ranges,
+            styles::word_emphasis_style(theme, origin, dl.highlighted_spans.is_some()),
+        ),
+        None => pairs,
+    }
+}
 
 #[derive(Clone, Default)]
 struct SbsRowMeta {
@@ -72,24 +93,29 @@ fn content_spans_for_diff_line(
     dl: &DiffLine,
     origin: LineOrigin,
     search: Option<(&crate::ui::text_utils::SearchPattern, Style)>,
+    changed: Changed,
 ) -> Vec<Span<'static>> {
     let base = match origin {
         LineOrigin::Context => styles::diff_context_style(theme),
         LineOrigin::Addition => styles::diff_add_style(theme),
         LineOrigin::Deletion => styles::diff_del_style(theme),
     };
-    let spans: Vec<Span<'static>> = if let Some(ref h) = dl.highlighted_spans {
+    let pairs: Vec<(Style, String)> = if let Some(ref h) = dl.highlighted_spans {
         h.iter()
             .map(|(s, t)| {
-                Span::styled(
-                    t.clone(),
+                (
                     styles::patch_highlighted_span_bg(*s, theme, origin),
+                    t.clone(),
                 )
             })
             .collect()
     } else {
-        vec![Span::styled(dl.content.clone(), base)]
+        vec![(base, dl.content.clone())]
     };
+    let spans: Vec<Span<'static>> = emphasize_changed(theme, dl, origin, pairs, changed)
+        .into_iter()
+        .map(|(style, text)| Span::styled(text, style))
+        .collect();
     match search {
         Some((needle, hl)) => apply_search_highlight_spans(spans, needle, hl),
         None => spans,
@@ -116,12 +142,10 @@ fn plain_cell_spans(
     width: usize,
     search: Option<(&crate::ui::text_utils::SearchPattern, Style)>,
 ) -> Vec<Span<'static>> {
-    if let Some((needle, hl)) = search
-        && let Some(highlighted) = apply_search_highlight_text(content, style, needle, hl)
-    {
-        return truncate_or_pad_pairs_by_chars(&highlighted, width, style);
-    }
-    vec![Span::styled(truncate_or_pad(content, width), style)]
+    let pairs = search
+        .and_then(|(needle, hl)| apply_search_highlight_text(content, style, needle, hl))
+        .unwrap_or_else(|| vec![(style, content.to_string())]);
+    truncate_or_pad_spans(&pairs, width, style)
 }
 
 fn column_pad_style(theme: &Theme, dl: &DiffLine, origin: LineOrigin) -> Style {
@@ -167,13 +191,18 @@ fn pan_spans(
     let mut visible = Vec::new();
     for span in spans {
         let mut text = String::new();
-        for ch in span.content.chars() {
-            let ch_width = ch.width().unwrap_or(if ch == '\t' { 1 } else { 0 });
+        for g in span.content.graphemes(true) {
+            let g_width = if g == "\t" { 1 } else { g.width() };
             if skipped < scroll_x {
-                skipped += ch_width;
-            } else if visible_width + ch_width <= width {
-                text.push(ch);
-                visible_width += ch_width;
+                skipped += g_width;
+                // The viewport starts inside a wide glyph: keep its remaining
+                // cells blank so the rest of the row stays aligned.
+                let lead = skipped.saturating_sub(scroll_x).min(width);
+                text.push_str(&" ".repeat(lead));
+                visible_width += lead;
+            } else if visible_width + g_width <= width {
+                text.push_str(g);
+                visible_width += g_width;
             } else {
                 if !text.is_empty() {
                     visible.push(Span::styled(text, span.style));
@@ -213,6 +242,7 @@ struct SideSpec {
     lineno: Option<u32>,
     marker: &'static str,
     marker_style: Style,
+    stage: char,
 }
 
 fn sbs_row_prefixes(
@@ -223,23 +253,14 @@ fn sbs_row_prefixes(
     lw: usize,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     let dim = styles::dim_style(theme);
-    let old_num = left
-        .lineno
-        .map(|n| format!("{n:>lw$}"))
-        .unwrap_or_else(|| " ".repeat(lw));
-    let new_num = right
-        .lineno
-        .map(|n| format!("{n:>lw$}"))
-        .unwrap_or_else(|| " ".repeat(lw));
-
     let left_prefix = vec![
         Span::styled(indicator, styles::current_line_indicator_style(theme)),
-        Span::styled(format!("{old_num} "), dim),
+        Span::styled(line_number_cell(left.lineno, lw, left.stage), dim),
         Span::styled(left.marker.to_string(), left.marker_style),
     ];
     let right_prefix = vec![
         Span::styled(" │ ", dim),
-        Span::styled(format!("{new_num} "), dim),
+        Span::styled(line_number_cell(right.lineno, lw, right.stage), dim),
         Span::styled(right.marker.to_string(), right.marker_style),
     ];
     (left_prefix, right_prefix)
@@ -381,15 +402,20 @@ impl SideBySideContext<'_> {
 pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focused_panel == FocusedPanel::Diff;
 
-    // When the diff is the only pane, drop the frame entirely — including its
-    // title row. The file name and stats are folded into the top header line
-    // instead (see status_bar::render_header) so there's a single header line.
-    let sole = app.is_diff_sole_pane();
+    // When the diff is the only pane, or minimal mode is on, drop the frame
+    // entirely — including its title row. File names stay on the in-diff
+    // file headers. A sole pane also folds the name into the top header
+    // (see status_bar::render_header); minimal mode hides that header too.
+    let frameless = app.hide_diff_frame();
     let mut block = Block::default()
-        .borders(if sole { Borders::NONE } else { Borders::ALL })
+        .borders(if frameless {
+            Borders::NONE
+        } else {
+            Borders::ALL
+        })
         .style(styles::panel_style(&app.theme))
         .border_style(styles::border_style(&app.theme, focused));
-    if !sole {
+    if !frameless {
         block = block
             .title(crate::ui::diff_view::diff_title(app, area.width))
             .title_top(diff_stat_title(app).right_aligned());
@@ -401,6 +427,8 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
     // Update viewport height for scroll calculations
     app.diff_state.viewport_height = inner.height as usize;
     app.diff_inner_area = Some(inner);
+
+    // Size the PR-info rows (built below) at the real width, not last frame's.
     app.sync_viewport_width(inner.width as usize);
 
     // Reset comment input annotation offset (will be set if a comment input box is rendered)
@@ -445,17 +473,6 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
     let mut lines: Vec<Line> = Vec::new();
     let mut line_idx: usize = 0;
 
-    // Track cursor position for IME when in Comment mode
-    let mut comment_cursor_logical_line: Option<usize> = None;
-    let mut comment_cursor_column: u16 = 0;
-    // Track the full extent of the comment input box so we can auto-scroll
-    // the viewport to keep it visible while the user types.
-    let mut comment_input_box_range: Option<(usize, usize)> = None;
-    let mut annotation_offset: Option<(usize, usize, usize)> = None;
-
-    let is_review_comment_mode =
-        app.input_mode == InputMode::Comment && app.comment_is_review_level;
-
     crate::ui::pr_info_panel::append_pr_info_section(
         app,
         &mut lines,
@@ -463,173 +480,15 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
         ctx.current_line_idx,
     );
 
-    // The `═══ Review Comments ═══` label is redundant in single-file
-    // view -- see the matching guard in `src/ui/diff_unified.rs`.
-    if app.show_review_comments_header() {
-        let general_indicator = cursor_indicator_spaced(line_idx, ctx.current_line_idx);
-        lines.push(Line::from(vec![
-            Span::styled(
-                general_indicator,
-                styles::current_line_indicator_style(&app.theme),
-            ),
-            Span::styled(
-                crate::ui::diff_view::REVIEW_COMMENTS_HEADER_PREFIX,
-                styles::file_header_style(&app.theme),
-            ),
-            Span::styled(
-                crate::ui::diff_view::HEADER_RULE,
-                styles::file_header_style(&app.theme),
-            ),
-        ]));
-        line_idx += 1;
-    }
-
-    for summary in &app.forge_review_summaries {
-        let summary_lines = comment_panel::format_remote_review_summary_lines(
-            &app.theme,
-            summary,
-            app.forge_kind(),
-            ctx.panel_width.saturating_sub(1),
-            app.render_markdown,
-        );
-        for mut summary_line in summary_lines {
-            let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-            summary_line.spans.insert(
-                0,
-                Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-            );
-            lines.push(summary_line);
-            line_idx += 1;
-        }
-    }
-
-    for comment in &app.session.review_comments {
-        let is_being_edited =
-            app.editing_comment_id.as_ref() == Some(&comment.id) && is_review_comment_mode;
-
-        if is_being_edited {
-            let (input_lines, cursor_info) = comment_panel::format_comment_input_lines(
-                &app.theme,
-                comment_type_presentation(app, &app.comment_type),
-                &app.comment_buffer,
-                app.comment_cursor,
-                None,
-                true,
-                ctx.panel_width.saturating_sub(1),
-                app.comment_vim_mode_label()
-                    .as_ref()
-                    .map(|(t, w)| (t.as_str(), *w)),
-                app.supports_keyboard_enhancement,
-            );
-            comment_cursor_logical_line = Some(line_idx + cursor_info.line_offset);
-            comment_cursor_column = 1 + cursor_info.column;
-            comment_input_box_range =
-                Some((line_idx, line_idx + input_lines.len().saturating_sub(1)));
-            let annotations_replaced = app.comment_display_lines(comment, inner.width as usize);
-            annotation_offset = Some((line_idx, input_lines.len(), annotations_replaced));
-
-            for mut input_line in input_lines {
-                let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-                input_line.spans.insert(
-                    0,
-                    Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                );
-                lines.push(input_line);
-                line_idx += 1;
-            }
-        } else {
-            let rows = app.comment_display_lines(comment, ctx.panel_width);
-            if !ctx.box_visible(line_idx, rows) {
-                skip_comment_box(&mut lines, &mut line_idx, rows);
-                continue;
-            }
-            let comment_lines = comment_panel::format_comment_lines(
-                &app.theme,
-                comment_type_presentation(app, &comment.comment_type),
-                &comment.content,
-                None,
-                ctx.panel_width.saturating_sub(1),
-                (comment.author != app.username).then_some(comment.author.as_str()),
-                app.render_markdown,
-            );
-            for mut comment_line in comment_lines {
-                let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-                comment_line.spans.insert(
-                    0,
-                    Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                );
-                lines.push(comment_line);
-                line_idx += 1;
-            }
-        }
-    }
-
-    // Reply drafts whose thread is not shown render as standalone boxes.
-    let mut reply_placement = crate::ui::diff_view::append_orphan_replies(
+    let review_section = crate::ui::diff_view::append_review_comments_section(
         app,
         &mut lines,
         &mut line_idx,
         ctx.current_line_idx,
+        ctx.panel_width,
+        (ctx.visible_start, ctx.visible_end),
     );
-
-    // Render remote review-level threads (general MR notes, line: None).
-    for thread in &app.forge_review_threads {
-        if thread.line.is_some() {
-            continue; // inline threads are rendered in-diff
-        }
-        let Some(muted) = app.thread_render_decision(thread) else {
-            continue;
-        };
-        if let Some(placement) = crate::ui::diff_view::append_remote_thread(
-            app,
-            thread,
-            muted,
-            &mut lines,
-            &mut line_idx,
-            ctx.current_line_idx,
-        ) {
-            reply_placement = Some(placement);
-        }
-    }
-    if let Some(placement) = reply_placement {
-        comment_cursor_logical_line = Some(placement.cursor_line);
-        comment_cursor_column = placement.cursor_column;
-        comment_input_box_range = Some((
-            placement.box_start,
-            placement.box_start + placement.box_len.saturating_sub(1),
-        ));
-        annotation_offset = Some((placement.box_start, placement.box_len, placement.replaced));
-    }
-
-    if is_review_comment_mode && app.editing_comment_id.is_none() {
-        let (input_lines, cursor_info) = comment_panel::format_comment_input_lines(
-            &app.theme,
-            comment_type_presentation(app, &app.comment_type),
-            &app.comment_buffer,
-            app.comment_cursor,
-            None,
-            false,
-            ctx.panel_width.saturating_sub(1),
-            app.comment_vim_mode_label()
-                .as_ref()
-                .map(|(t, w)| (t.as_str(), *w)),
-            app.supports_keyboard_enhancement,
-        );
-        comment_cursor_logical_line = Some(line_idx + cursor_info.line_offset);
-        comment_cursor_column = 1 + cursor_info.column;
-        comment_input_box_range = Some((line_idx, line_idx + input_lines.len().saturating_sub(1)));
-        annotation_offset = Some((line_idx, input_lines.len(), 0));
-
-        for mut input_line in input_lines {
-            let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-            input_line.spans.insert(
-                0,
-                Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-            );
-            lines.push(input_line);
-            line_idx += 1;
-        }
-    }
+    let mut input = review_section;
 
     crate::ui::pr_info_panel::append_issue_comments_section(
         app,
@@ -651,181 +510,23 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
             continue;
         }
         let path = file.display_path();
-        let is_reviewed = app.session.is_file_reviewed(path);
-
-        if !app.is_single_file_view {
-            let indicator = cursor_indicator_spaced(line_idx, ctx.current_line_idx);
-            let header_text = crate::ui::diff_view::file_header_prefix_text(app, file);
-            lines.push(Line::from(vec![
-                Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                Span::styled(header_text, styles::file_header_style(&app.theme)),
-                Span::styled(
-                    crate::ui::diff_view::HEADER_RULE,
-                    styles::file_header_style(&app.theme),
-                ),
-            ]));
-            line_idx += 1;
-        }
-
-        // Reviewed files normally collapse in continuous view. A summary jump
-        // may reveal one target body without changing its reviewed marker.
-        if app.should_collapse_file(file_idx) {
+        let file_answers = ctx.answers.file(path);
+        let file_body = append_file_preamble(
+            app,
+            &mut lines,
+            &mut line_idx,
+            ctx.current_line_idx,
+            file_idx,
+            file,
+            ctx.panel_width,
+            (ctx.visible_start, ctx.visible_end),
+            file_answers,
+            &mut input,
+        );
+        if file_body == FileBody::Collapsed {
             continue;
         }
-        if is_reviewed && app.is_single_file_view {
-            let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-            lines.push(Line::from(vec![
-                Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                Span::styled(
-                    crate::ui::diff_view::REVIEWED_BANNER_TEXT,
-                    Style::default()
-                        .fg(app.theme.fg_secondary)
-                        .add_modifier(Modifier::DIM),
-                ),
-            ]));
-            line_idx += 1;
-        }
-
-        // Check if we're editing/adding a file-level comment for this file
-        let is_file_comment_mode = app.input_mode == InputMode::Comment
-            && app.comment_is_file_level
-            && file_idx == app.diff_state.current_file_idx;
-
-        // Show file-level comments
-        if let Some(review) = app.session.files.get(path) {
-            for comment in &review.file_comments {
-                if !app.comment_visible(comment) {
-                    continue;
-                }
-                // Skip rendering this comment if it's being edited
-                let is_being_edited =
-                    app.editing_comment_id.as_ref() == Some(&comment.id) && is_file_comment_mode;
-
-                if is_being_edited {
-                    // Render the inline input instead
-                    let (input_lines, cursor_info) =
-                        comment_panel::format_comment_input_lines_with_path(
-                            &app.theme,
-                            comment_type_presentation(app, &app.comment_type),
-                            &app.comment_buffer,
-                            app.comment_cursor,
-                            None,
-                            true,
-                            ctx.panel_width.saturating_sub(1),
-                            app.comment_vim_mode_label()
-                                .as_ref()
-                                .map(|(t, w)| (t.as_str(), *w)),
-                            app.supports_keyboard_enhancement,
-                            Some(path),
-                        );
-                    comment_cursor_logical_line = Some(line_idx + cursor_info.line_offset);
-                    comment_cursor_column = 1 + cursor_info.column;
-                    comment_input_box_range =
-                        Some((line_idx, line_idx + input_lines.len().saturating_sub(1)));
-                    let annotations_replaced =
-                        app.comment_display_lines(comment, inner.width as usize);
-                    annotation_offset = Some((line_idx, input_lines.len(), annotations_replaced));
-
-                    for mut input_line in input_lines {
-                        let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-                        input_line.spans.insert(
-                            0,
-                            Span::styled(
-                                indicator,
-                                styles::current_line_indicator_style(&app.theme),
-                            ),
-                        );
-                        lines.push(input_line);
-                        line_idx += 1;
-                    }
-                } else {
-                    let rows = app.comment_display_lines(comment, ctx.panel_width);
-                    if !ctx.box_visible(line_idx, rows) {
-                        skip_comment_box(&mut lines, &mut line_idx, rows);
-                        continue;
-                    }
-                    let comment_lines = comment_panel::format_comment_lines_with_path(
-                        &app.theme,
-                        comment_type_presentation(app, &comment.comment_type),
-                        &comment.content,
-                        None,
-                        ctx.panel_width.saturating_sub(1),
-                        (comment.author != app.username).then_some(comment.author.as_str()),
-                        app.render_markdown,
-                        Some(path),
-                    );
-                    for mut comment_line in comment_lines {
-                        let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-                        comment_line.spans.insert(
-                            0,
-                            Span::styled(
-                                indicator,
-                                styles::current_line_indicator_style(&app.theme),
-                            ),
-                        );
-                        lines.push(comment_line);
-                        line_idx += 1;
-                    }
-                }
-            }
-        }
-
-        // Render inline input for new file-level comment
-        if is_file_comment_mode && app.editing_comment_id.is_none() {
-            let (input_lines, cursor_info) = comment_panel::format_comment_input_lines_with_path(
-                &app.theme,
-                comment_type_presentation(app, &app.comment_type),
-                &app.comment_buffer,
-                app.comment_cursor,
-                None,
-                false,
-                ctx.panel_width.saturating_sub(1),
-                app.comment_vim_mode_label()
-                    .as_ref()
-                    .map(|(t, w)| (t.as_str(), *w)),
-                app.supports_keyboard_enhancement,
-                Some(path),
-            );
-            comment_cursor_logical_line = Some(line_idx + cursor_info.line_offset);
-            comment_cursor_column = 1 + cursor_info.column;
-            comment_input_box_range =
-                Some((line_idx, line_idx + input_lines.len().saturating_sub(1)));
-            annotation_offset = Some((line_idx, input_lines.len(), 0));
-
-            for mut input_line in input_lines {
-                let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
-                input_line.spans.insert(
-                    0,
-                    Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                );
-                lines.push(input_line);
-                line_idx += 1;
-            }
-        }
-
-        // Answers from pi about the file as a whole.
-        if let Some(answers) = ctx.answers.file(path) {
-            crate::agent::answer_box::append_answer_boxes(
-                app,
-                answers.file_only(),
-                &mut lines,
-                &mut line_idx,
-                ctx.current_line_idx,
-                (ctx.visible_start, ctx.visible_end),
-            );
-        }
-
-        if file.is_too_large || file.is_binary || file.hunks.is_empty() {
-            let indicator = cursor_indicator_spaced(line_idx, ctx.current_line_idx);
-            lines.push(Line::from(vec![
-                Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                Span::styled(
-                    crate::ui::diff_view::binary_or_empty_label(file),
-                    styles::dim_style(&app.theme),
-                ),
-            ]));
-            line_idx += 1;
-        } else {
+        if file_body == FileBody::Hunks {
             let line_comments = app
                 .session
                 .files
@@ -834,151 +535,28 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
                 .unwrap_or(&crate::ui::diff_view::EMPTY_LINE_COMMENTS);
 
             for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
-                // Calculate and render gap before this hunk
-                let prev_hunk = if hunk_idx > 0 {
-                    file.hunks.get(hunk_idx - 1)
-                } else {
-                    None
-                };
-                let gap = calculate_gap(
-                    prev_hunk.map(|h| (&h.new_start, &h.new_count)),
-                    hunk.new_start,
-                );
-
-                let gap_id = GapId { file_idx, hunk_idx };
-
-                if gap > 0 && app.should_render_gap_before_hunk(file_idx, hunk_idx) {
-                    let top_lines = app.expanded_top.get(&gap_id);
-                    let bot_lines = app.expanded_bottom.get(&gap_id);
-                    let top_len = top_lines.map_or(0, |v| v.len());
-                    let bot_len = bot_lines.map_or(0, |v| v.len());
-                    let remaining = (gap as usize).saturating_sub(top_len + bot_len);
-                    let is_top_of_file = hunk_idx == 0;
-
-                    // Render top expanded lines
-                    if let Some(top) = top_lines {
-                        for expanded_line in top {
-                            if !ctx.is_visible(line_idx) {
-                                lines.push(Line::default());
-                                line_idx += 1;
-                            } else {
-                                render_sbs_expanded_context_line(
-                                    &mut lines,
-                                    &mut line_idx,
-                                    expanded_line,
-                                    &ctx,
-                                );
-                            }
-                            line_idx = add_answers_to_row(
-                                &ctx,
-                                file_idx,
-                                expanded_line.old_lineno,
-                                expanded_line.new_lineno,
-                                line_idx,
-                                &mut lines,
-                            );
-                        }
-                    }
-
-                    // Render expanders / hidden lines
-                    if remaining > 0 {
-                        if is_top_of_file {
-                            if remaining > GAP_EXPAND_BATCH {
-                                render_hidden_lines(
-                                    &mut lines,
-                                    &mut line_idx,
-                                    ctx.current_line_idx,
-                                    remaining,
-                                    &app.theme,
-                                );
-                            }
-                            render_expander_line(
-                                &mut lines,
-                                &mut line_idx,
-                                ctx.current_line_idx,
-                                ExpandDirection::Up,
-                                remaining,
-                                &app.theme,
-                            );
-                        } else if remaining >= GAP_EXPAND_BATCH {
-                            render_expander_line(
-                                &mut lines,
-                                &mut line_idx,
-                                ctx.current_line_idx,
-                                ExpandDirection::Down,
-                                remaining,
-                                &app.theme,
-                            );
-                            render_hidden_lines(
-                                &mut lines,
-                                &mut line_idx,
-                                ctx.current_line_idx,
-                                remaining,
-                                &app.theme,
-                            );
-                            render_expander_line(
-                                &mut lines,
-                                &mut line_idx,
-                                ctx.current_line_idx,
-                                ExpandDirection::Up,
-                                remaining,
-                                &app.theme,
-                            );
-                        } else {
-                            render_expander_line(
-                                &mut lines,
-                                &mut line_idx,
-                                ctx.current_line_idx,
-                                ExpandDirection::Both,
-                                remaining,
-                                &app.theme,
-                            );
-                        }
-                    }
-
-                    // Render bottom expanded lines
-                    if let Some(bot) = bot_lines {
-                        for expanded_line in bot {
-                            if !ctx.is_visible(line_idx) {
-                                lines.push(Line::default());
-                                line_idx += 1;
-                            } else {
-                                render_sbs_expanded_context_line(
-                                    &mut lines,
-                                    &mut line_idx,
-                                    expanded_line,
-                                    &ctx,
-                                );
-                            }
-                            line_idx = add_answers_to_row(
-                                &ctx,
-                                file_idx,
-                                expanded_line.old_lineno,
-                                expanded_line.new_lineno,
-                                line_idx,
-                                &mut lines,
-                            );
-                        }
-                    }
-                }
-
-                // Hunk header
-                let is_hunk_reviewed = app.is_hunk_reviewed(file_idx, hunk_idx);
-                let (hunk_header_text, hunk_header_style) =
-                    hunk_header_text_and_style(&app.theme, hunk, is_hunk_reviewed);
-                let indicator = cursor_indicator_spaced(line_idx, ctx.current_line_idx);
-                lines.push(Line::from(vec![
-                    Span::styled(indicator, styles::current_line_indicator_style(&app.theme)),
-                    Span::styled(hunk_header_text, hunk_header_style),
-                ]));
-                line_idx += 1;
-                if app.should_collapse_hunk(file_idx, hunk_idx) {
+                if append_gap_and_hunk_header(
+                    app,
+                    &mut lines,
+                    &mut line_idx,
+                    ctx.current_line_idx,
+                    (ctx.visible_start, ctx.visible_end),
+                    file,
+                    file_idx,
+                    hunk_idx,
+                    file_answers,
+                    |lines, line_idx, expanded_line| {
+                        render_sbs_expanded_context_line(lines, line_idx, expanded_line, &ctx);
+                    },
+                ) {
                     continue;
                 }
 
                 // Process diff lines in side-by-side format
+                let word_ranges = app.hunk_word_ranges(file_idx, hunk_idx);
                 let (new_line_idx, cursor_info) = render_hunk_lines_side_by_side(
                     &hunk.lines,
+                    word_ranges.as_deref(),
                     line_comments,
                     &ctx,
                     file_idx,
@@ -987,105 +565,28 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
                 );
                 line_idx = new_line_idx;
                 if let Some((line, col, box_start, box_end, annotations_replaced)) = cursor_info {
-                    comment_cursor_logical_line = Some(line);
-                    comment_cursor_column = col;
-                    comment_input_box_range = Some((box_start, box_end));
+                    input.cursor_logical_line = Some(line);
+                    input.cursor_column = col;
+                    input.input_box_range = Some((box_start, box_end));
                     let box_len = box_end - box_start + 1;
-                    annotation_offset = Some((box_start, box_len, annotations_replaced));
+                    input.annotation_offset = Some((box_start, box_len, annotations_replaced));
                 }
             }
         }
 
-        // End-of-file gap (after all hunks, not for deleted files)
-        if file.status != FileStatus::Deleted
-            && matches!(
-                app.diff_source,
-                DiffSource::WorkingTree
-                    | DiffSource::Unstaged
-                    | DiffSource::StagedAndUnstaged
-                    | DiffSource::StagedUnstagedAndCommits(_)
-                    | DiffSource::CommitRange(_)
-                    | DiffSource::PullRequest(_)
-            )
-            && let Some(last_hunk) = file.hunks.last()
-        {
-            let eof_start = last_hunk.new_start + last_hunk.new_count;
-            if let Some(&total) = app.file_line_count_cache.get(&file_idx)
-                && eof_start <= total
-            {
-                let gap = (total - eof_start + 1) as usize;
-                let eof_gap_id = GapId {
-                    file_idx,
-                    hunk_idx: file.hunks.len(),
-                };
-                let top_lines = app.expanded_top.get(&eof_gap_id);
-                let bot_lines = app.expanded_bottom.get(&eof_gap_id);
-                let top_len = top_lines.map_or(0, |v| v.len());
-                let bot_len = bot_lines.map_or(0, |v| v.len());
-                let remaining = gap.saturating_sub(top_len + bot_len);
-
-                // Render top expanded lines (↓ direction)
-                if let Some(top) = top_lines {
-                    for expanded_line in top {
-                        render_sbs_expanded_context_line(
-                            &mut lines,
-                            &mut line_idx,
-                            expanded_line,
-                            &ctx,
-                        );
-                        line_idx = add_answers_to_row(
-                            &ctx,
-                            file_idx,
-                            expanded_line.old_lineno,
-                            expanded_line.new_lineno,
-                            line_idx,
-                            &mut lines,
-                        );
-                    }
-                }
-
-                // Expander / hidden lines
-                if remaining > 0 {
-                    render_expander_line(
-                        &mut lines,
-                        &mut line_idx,
-                        ctx.current_line_idx,
-                        ExpandDirection::Down,
-                        remaining,
-                        &app.theme,
-                    );
-                    if remaining > GAP_EXPAND_BATCH {
-                        render_hidden_lines(
-                            &mut lines,
-                            &mut line_idx,
-                            ctx.current_line_idx,
-                            remaining,
-                            &app.theme,
-                        );
-                    }
-                }
-
-                // Render bottom expanded lines
-                if let Some(bot) = bot_lines {
-                    for expanded_line in bot {
-                        render_sbs_expanded_context_line(
-                            &mut lines,
-                            &mut line_idx,
-                            expanded_line,
-                            &ctx,
-                        );
-                        line_idx = add_answers_to_row(
-                            &ctx,
-                            file_idx,
-                            expanded_line.old_lineno,
-                            expanded_line.new_lineno,
-                            line_idx,
-                            &mut lines,
-                        );
-                    }
-                }
-            }
-        }
+        append_eof_gap(
+            app,
+            &mut lines,
+            &mut line_idx,
+            ctx.current_line_idx,
+            (ctx.visible_start, ctx.visible_end),
+            file,
+            file_idx,
+            file_answers,
+            |lines, line_idx, expanded_line| {
+                render_sbs_expanded_context_line(lines, line_idx, expanded_line, &ctx);
+            },
+        );
 
         // Spacing between files
         let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
@@ -1105,15 +606,15 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
         std::mem::take(&mut *m)
     };
     drop(ctx);
-    app.comment_input_annotation_offset = annotation_offset;
+    app.comment_input_annotation_offset = input.annotation_offset;
 
     // Auto-scroll so the comment input box stays visible while the user types.
     let wrap = app.diff_state.wrap_lines;
     let viewport_width = inner.width as usize;
     scroll_comment_input_into_view(
         &mut app.diff_state.scroll_offset,
-        comment_input_box_range,
-        comment_cursor_logical_line,
+        input.input_box_range,
+        input.cursor_logical_line,
         inner.height as usize,
         lines.len(),
         |idx| sbs_row_height(&lines, &sbs_meta, idx, wrap, content_width, viewport_width),
@@ -1123,17 +624,6 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
         .into_iter()
         .skip(app.diff_state.scroll_offset)
         .take(inner.height as usize)
-        .collect();
-
-    // Calculate the width of each line for max_content_width and visible line count
-    let line_widths: Vec<usize> = visible_lines_unscrolled
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.width())
-                .sum::<usize>()
-        })
         .collect();
 
     let max_content_width = sbs_meta
@@ -1217,24 +707,33 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
             .into_iter()
             .enumerate()
             .map(|(i, line)| {
-                if scroll_x == 0 || comment_box_row(&line).is_some() {
+                if comment_box_row(&line).is_some() {
                     line
                 } else {
                     sbs_meta
                         .get(&(scroll_offset + i))
                         .map(|meta| pan_sbs_row(meta, scroll_x, content_width))
-                        .unwrap_or_else(|| apply_horizontal_scroll(line, scroll_x))
+                        .unwrap_or_else(|| {
+                            if scroll_x == 0 {
+                                line
+                            } else {
+                                apply_horizontal_scroll(line, scroll_x)
+                            }
+                        })
                 }
             })
             .collect(),
     };
 
+    // Widths of the rows actually drawn (post-wrap, post-scroll): the overlays
+    // fill the space after the real content, so they must not guess it.
+    let row_widths: Vec<usize> = visible_lines.iter().map(Line::width).collect();
+
     let overlay_ctx = crate::ui::diff_view::DiffOverlayPaint {
         inner,
         visible_lines_unscrolled: &visible_lines_unscrolled_for_overlay,
-        line_widths: &line_widths,
+        row_widths: &row_widths,
         row_heights: &row_heights,
-        wrap_lines: app.diff_state.wrap_lines,
         viewport_width: inner.width as usize,
         scroll_x,
         scroll_offset: app.diff_state.scroll_offset,
@@ -1274,7 +773,7 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
     crate::ui::diff_view::paint_comment_box_right_border(frame, &overlay_ctx);
 
     // Calculate screen position for comment cursor if in Comment mode
-    if let Some(cursor_logical_line) = comment_cursor_logical_line {
+    if let Some(cursor_logical_line) = input.cursor_logical_line {
         let scroll_offset = app.diff_state.scroll_offset;
         let visible_lines_count = app.diff_state.visible_line_count.max(1);
 
@@ -1296,7 +795,7 @@ pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
                 visual_row = logical_offset as u16;
             }
 
-            let screen_col = inner.x + comment_cursor_column;
+            let screen_col = inner.x + input.cursor_column;
             let screen_row_abs = inner.y + visual_row;
 
             app.comment_cursor_screen_pos = Some((screen_col, screen_row_abs));
@@ -1311,6 +810,8 @@ fn render_sbs_expanded_context_line(
     expanded_line: &crate::model::DiffLine,
     ctx: &SideBySideContext,
 ) {
+    #[cfg(test)]
+    crate::ui::diff_view::EXPANDED_ROWS_BUILT.with(|v| v.set(v.get() + 1));
     let theme = ctx.theme;
     let lw = ctx.lineno_width;
     let content_width = ctx.content_width;
@@ -1377,6 +878,7 @@ fn render_sbs_expanded_context_line(
 /// Returns (new_line_idx, optional cursor info for inline comment input)
 fn render_hunk_lines_side_by_side(
     hunk_lines: &[crate::model::DiffLine],
+    word_ranges: Option<&[Option<ChangedRanges>]>,
     line_comments: &std::collections::HashMap<u32, Vec<crate::model::Comment>>,
     ctx: &SideBySideContext,
     file_idx: usize,
@@ -1434,6 +936,7 @@ fn render_hunk_lines_side_by_side(
                 let (new_line_idx, lines_processed, cursor_info) =
                     render_deletion_addition_pair_side_by_side(
                         hunk_lines,
+                        word_ranges,
                         i,
                         line_comments,
                         ctx,
@@ -1533,7 +1036,7 @@ fn render_context_line_side_by_side(
         lines.push(Line::from(spans));
 
         let content =
-            content_spans_for_diff_line(ctx.theme, diff_line, LineOrigin::Context, search);
+            content_spans_for_diff_line(ctx.theme, diff_line, LineOrigin::Context, search, None);
         let ctx_style = styles::diff_context_style(ctx.theme);
         let (lp, rp) = sbs_row_prefixes(
             ctx.theme,
@@ -1542,11 +1045,13 @@ fn render_context_line_side_by_side(
                 lineno: ctx.display_lineno(diff_line.old_lineno, line_idx),
                 marker: " ",
                 marker_style: ctx_style,
+                stage: ' ',
             },
             SideSpec {
                 lineno: ctx.display_lineno(diff_line.new_lineno, line_idx),
                 marker: " ",
                 marker_style: ctx_style,
+                stage: ' ',
             },
             w,
         );
@@ -1568,22 +1073,21 @@ fn render_context_line_side_by_side(
 
     // Add comments if any
     let mut cursor_info_out: Option<SideBySideCursorInfo> = None;
-    if let Some(new_ln) = diff_line.new_lineno {
-        let (new_line_idx, cursor_info) = add_comments_to_line(
-            new_ln,
-            line_comments,
-            LineSide::New,
-            ctx,
-            file_idx,
-            line_idx,
-            lines,
-        );
-        line_idx = new_line_idx;
-        cursor_info_out = cursor_info;
+    // A context row exists on both sides, so comments anchored to either
+    // line number render beneath it (Old first, matching unified mode).
+    for (line_no, side) in [
+        (diff_line.old_lineno, LineSide::Old),
+        (diff_line.new_lineno, LineSide::New),
+    ] {
+        let Some(line_no) = line_no else { continue };
+        let (next_idx, cursor_info) =
+            add_comments_to_line(line_no, line_comments, side, ctx, file_idx, line_idx, lines);
+        line_idx = next_idx;
+        cursor_info_out = cursor_info_out.or(cursor_info);
         if let Some(file) = ctx.app.diff_files.get(file_idx) {
             let (new_line_idx, thread_cursor_info) = add_remote_threads_to_line(
-                new_ln,
-                LineSide::New,
+                line_no,
+                side,
                 ctx,
                 file.display_path(),
                 line_idx,
@@ -1609,8 +1113,10 @@ fn render_context_line_side_by_side(
 
 /// Render paired deletions and additions side-by-side
 /// Returns (line_idx, skip_count, optional cursor info for inline comment input)
+#[allow(clippy::too_many_arguments)]
 fn render_deletion_addition_pair_side_by_side(
     hunk_lines: &[crate::model::DiffLine],
+    word_ranges: Option<&[Option<ChangedRanges>]>,
     start_idx: usize,
     line_comments: &std::collections::HashMap<u32, Vec<crate::model::Comment>>,
     ctx: &SideBySideContext,
@@ -1640,6 +1146,13 @@ fn render_deletion_addition_pair_side_by_side(
     for offset in 0..max_lines {
         let del_opt = (offset < del_count).then(|| &hunk_lines[start_idx + offset]);
         let add_opt = (offset < add_count).then(|| &hunk_lines[add_start + offset]);
+        let changed_at = |idx: usize| {
+            word_ranges
+                .and_then(|ranges| ranges.get(idx))
+                .and_then(Option::as_deref)
+        };
+        let del_changed = changed_at(start_idx + offset);
+        let add_changed = changed_at(add_start + offset);
         if ctx.is_visible(line_idx) {
             let indicator = cursor_indicator(line_idx, ctx.current_line_idx);
 
@@ -1658,6 +1171,7 @@ fn render_deletion_addition_pair_side_by_side(
                     ctx.lineno_width,
                     ctx.display_lineno(del_line.old_lineno, line_idx),
                     ctx.search_for(line_idx),
+                    del_changed,
                 );
             } else {
                 add_empty_column_spans(&mut spans, ctx.content_width, ctx.lineno_width);
@@ -1675,6 +1189,7 @@ fn render_deletion_addition_pair_side_by_side(
                     ctx.lineno_width,
                     ctx.display_lineno(add_line.new_lineno, line_idx),
                     ctx.search_for(line_idx),
+                    add_changed,
                 );
             } else {
                 add_empty_column_spans(&mut spans, ctx.content_width, ctx.lineno_width);
@@ -1691,11 +1206,16 @@ fn render_deletion_addition_pair_side_by_side(
                             dl,
                             LineOrigin::Deletion,
                             ctx.search_for(line_idx),
+                            del_changed,
                         ),
                         column_pad_style(ctx.theme, dl, LineOrigin::Deletion),
                         "▌",
                         ctx.display_lineno(dl.old_lineno, line_idx),
-                        styles::diff_del_style(ctx.theme),
+                        styles::diff_marker_style(
+                            ctx.theme,
+                            LineOrigin::Deletion,
+                            dl.highlighted_spans.is_some(),
+                        ),
                     ),
                     None => (Vec::new(), Style::default(), " ", None, Style::default()),
                 };
@@ -1707,11 +1227,16 @@ fn render_deletion_addition_pair_side_by_side(
                             al,
                             LineOrigin::Addition,
                             ctx.search_for(line_idx),
+                            add_changed,
                         ),
                         column_pad_style(ctx.theme, al, LineOrigin::Addition),
                         "▌",
                         ctx.display_lineno(al.new_lineno, line_idx),
-                        styles::diff_add_style(ctx.theme),
+                        styles::diff_marker_style(
+                            ctx.theme,
+                            LineOrigin::Addition,
+                            al.highlighted_spans.is_some(),
+                        ),
                     ),
                     None => (Vec::new(), Style::default(), " ", None, Style::default()),
                 };
@@ -1722,11 +1247,13 @@ fn render_deletion_addition_pair_side_by_side(
                     lineno: left_lineno,
                     marker: left_marker,
                     marker_style: left_marker_style,
+                    stage: del_opt.map_or(' ', stage_cell),
                 },
                 SideSpec {
                     lineno: right_lineno,
                     marker: right_marker,
                     marker_style: right_marker_style,
+                    stage: add_opt.map_or(' ', stage_cell),
                 },
                 w,
             );
@@ -1851,6 +1378,7 @@ fn render_standalone_addition_side_by_side(
             ctx.lineno_width,
             ctx.display_lineno(diff_line.new_lineno, line_idx),
             ctx.search_for(line_idx),
+            None,
         );
 
         lines.push(Line::from(spans));
@@ -1861,6 +1389,7 @@ fn render_standalone_addition_side_by_side(
             diff_line,
             LineOrigin::Addition,
             ctx.search_for(line_idx),
+            None,
         );
         let right_pad = column_pad_style(ctx.theme, diff_line, LineOrigin::Addition);
         let (lp, rp) = sbs_row_prefixes(
@@ -1870,11 +1399,17 @@ fn render_standalone_addition_side_by_side(
                 lineno: None,
                 marker: " ",
                 marker_style: Style::default(),
+                stage: ' ',
             },
             SideSpec {
                 lineno: ctx.display_lineno(diff_line.new_lineno, line_idx),
                 marker: "▌",
-                marker_style: styles::diff_add_style(ctx.theme),
+                marker_style: styles::diff_marker_style(
+                    ctx.theme,
+                    LineOrigin::Addition,
+                    diff_line.highlighted_spans.is_some(),
+                ),
+                stage: stage_cell(diff_line),
             },
             w,
         );
@@ -2002,6 +1537,7 @@ fn render_commit_message_line_side_by_side(
 }
 
 /// Add deletion line spans to the spans vector
+#[allow(clippy::too_many_arguments)]
 fn add_deletion_spans(
     theme: &Theme,
     spans: &mut Vec<Span>,
@@ -2010,16 +1546,20 @@ fn add_deletion_spans(
     lw: usize,
     display_lineno: Option<u32>,
     search: Option<(&crate::ui::text_utils::SearchPattern, Style)>,
+    changed: Changed,
 ) {
-    let line_num = display_lineno
-        .map(|n| format!("{n:>lw$}"))
-        .unwrap_or_else(|| " ".repeat(lw));
-
     spans.push(Span::styled(
-        format!("{line_num} "),
+        line_number_cell(display_lineno, lw, stage_cell(diff_line)),
         styles::dim_style(theme),
     ));
-    spans.push(Span::styled("▌".to_string(), styles::diff_del_style(theme)));
+    spans.push(Span::styled(
+        "▌".to_string(),
+        styles::diff_marker_style(
+            theme,
+            LineOrigin::Deletion,
+            diff_line.highlighted_spans.is_some(),
+        ),
+    ));
 
     // Use syntax highlighting if available
     if let Some(ref highlighted) = diff_line.highlighted_spans {
@@ -2033,8 +1573,14 @@ fn add_deletion_spans(
                 )
             })
             .collect();
+        let patched = emphasize_changed(theme, diff_line, LineOrigin::Deletion, patched, changed);
         let content_spans = searched_cell_spans(&patched, content_width, syntax_pad_style, search);
         spans.extend(content_spans);
+    } else if changed.is_some() {
+        let style = styles::diff_del_style(theme);
+        let pairs = vec![(style, diff_line.content.clone())];
+        let pairs = emphasize_changed(theme, diff_line, LineOrigin::Deletion, pairs, changed);
+        spans.extend(searched_cell_spans(&pairs, content_width, style, search));
     } else {
         spans.extend(plain_cell_spans(
             &diff_line.content,
@@ -2046,6 +1592,7 @@ fn add_deletion_spans(
 }
 
 /// Add addition line spans to the spans vector
+#[allow(clippy::too_many_arguments)]
 fn add_addition_spans(
     theme: &Theme,
     spans: &mut Vec<Span>,
@@ -2054,16 +1601,20 @@ fn add_addition_spans(
     lw: usize,
     display_lineno: Option<u32>,
     search: Option<(&crate::ui::text_utils::SearchPattern, Style)>,
+    changed: Changed,
 ) {
-    let line_num = display_lineno
-        .map(|n| format!("{n:>lw$}"))
-        .unwrap_or_else(|| " ".repeat(lw));
-
     spans.push(Span::styled(
-        format!("{line_num} "),
+        line_number_cell(display_lineno, lw, stage_cell(diff_line)),
         styles::dim_style(theme),
     ));
-    spans.push(Span::styled("▌".to_string(), styles::diff_add_style(theme)));
+    spans.push(Span::styled(
+        "▌".to_string(),
+        styles::diff_marker_style(
+            theme,
+            LineOrigin::Addition,
+            diff_line.highlighted_spans.is_some(),
+        ),
+    ));
 
     // Use syntax highlighting if available
     if let Some(ref highlighted) = diff_line.highlighted_spans {
@@ -2077,8 +1628,14 @@ fn add_addition_spans(
                 )
             })
             .collect();
+        let patched = emphasize_changed(theme, diff_line, LineOrigin::Addition, patched, changed);
         let content_spans = searched_cell_spans(&patched, content_width, syntax_pad_style, search);
         spans.extend(content_spans);
+    } else if changed.is_some() {
+        let style = styles::diff_add_style(theme);
+        let pairs = vec![(style, diff_line.content.clone())];
+        let pairs = emphasize_changed(theme, diff_line, LineOrigin::Addition, pairs, changed);
+        spans.extend(searched_cell_spans(&pairs, content_width, style, search));
     } else {
         spans.extend(plain_cell_spans(
             &diff_line.content,
@@ -2377,7 +1934,7 @@ mod remote_comments_side_by_side_snapshot_tests {
     use crate::forge::traits::{ForgeRepository, PrSessionKey};
     use crate::model::{
         DiffFile, DiffHunk, DiffLine, FileStatus, LineOrigin, LineSide, ReviewSession,
-        SessionDiffSource,
+        SessionDiffSource, StageState,
     };
     use crate::syntax::SyntaxHighlighter;
     use crate::theme::Theme;
@@ -2388,6 +1945,7 @@ mod remote_comments_side_by_side_snapshot_tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::path::{Path, PathBuf};
+    use unicode_width::UnicodeWidthStr;
 
     struct SnapshotVcs {
         info: VcsInfo,
@@ -2438,18 +1996,20 @@ mod remote_comments_side_by_side_snapshot_tests {
             DiffLine {
                 origin: LineOrigin::Context,
                 content: "first".to_string(),
-                raw_content: None,
                 old_lineno: Some(1),
                 new_lineno: Some(1),
+                raw_content: None,
                 highlighted_spans: None,
+                stage: None,
             },
             DiffLine {
                 origin: LineOrigin::Addition,
                 content: "second".to_string(),
-                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(2),
+                raw_content: None,
                 highlighted_spans: None,
+                stage: None,
             },
         ];
         let hunk = DiffHunk {
@@ -2486,9 +2046,8 @@ mod remote_comments_side_by_side_snapshot_tests {
                 id: "C".to_string(),
                 author: Some("alice".to_string()),
                 body: "sbs hello".to_string(),
-                created_at: None,
-                in_reply_to: None,
                 url: "https://example.com".to_string(),
+                ..Default::default()
             }],
         }
     }
@@ -2577,10 +2136,11 @@ mod remote_comments_side_by_side_snapshot_tests {
             .map(|n| DiffLine {
                 origin: LineOrigin::Addition,
                 content: format!("line {n}"),
-                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(n),
+                raw_content: None,
                 highlighted_spans: None,
+                stage: None,
             })
             .collect();
         let hunks = vec![DiffHunk {
@@ -2635,6 +2195,106 @@ mod remote_comments_side_by_side_snapshot_tests {
         );
     }
 
+    /// One context row (old 3 / new 4) in a PR app, side-by-side.
+    fn context_row_app() -> (App, PathBuf) {
+        let hunks = vec![DiffHunk {
+            header: "@@ -3,1 +4,1 @@".to_string(),
+            lines: vec![DiffLine {
+                origin: LineOrigin::Context,
+                content: "shared".to_string(),
+                old_lineno: Some(3),
+                new_lineno: Some(4),
+                raw_content: None,
+                highlighted_spans: None,
+                stage: None,
+            }],
+            old_start: 3,
+            old_count: 1,
+            new_start: 4,
+            new_count: 1,
+        }];
+        let content_hash = DiffFile::compute_content_hash(&hunks);
+        let path = PathBuf::from("src/lib.rs");
+        let file = DiffFile {
+            old_path: Some(path.clone()),
+            new_path: Some(path.clone()),
+            status: FileStatus::Modified,
+            hunks,
+            is_binary: false,
+            is_too_large: false,
+            is_commit_message: false,
+            content_hash,
+        };
+        (make_pr_app_with(vec![file]), path)
+    }
+
+    fn add_local_comment(app: &mut App, path: &PathBuf, line: u32, side: LineSide, text: &str) {
+        use crate::model::{Comment, CommentType};
+        app.session
+            .get_file_mut(path)
+            .expect("file registered in session")
+            .add_line_comment(
+                line,
+                Comment::new(text.to_string(), CommentType::from_id("note"), Some(side)),
+            );
+        app.rebuild_annotations();
+    }
+
+    /// An Old-side comment on a context row (reachable via `<leader>h`) must
+    /// render in side-by-side mode, with annotations and height model agreeing.
+    #[test]
+    fn should_render_old_side_comment_on_context_row() {
+        use crate::app::AnnotatedLine;
+
+        const NEEDLE: &str = "old-side-context-note";
+        let (mut app, path) = context_row_app();
+        add_local_comment(&mut app, &path, 3, LineSide::Old, NEEDLE);
+
+        assert!(
+            app.line_annotations
+                .iter()
+                .any(|a| matches!(a, AnnotatedLine::LineComment { .. })),
+            "old-side comment should be annotated"
+        );
+        let body = body_text(&draw(&mut app));
+        assert!(body.contains(NEEDLE), "old-side comment missing:\n{body}");
+    }
+
+    /// The height model must count Old-side local comments on context rows,
+    /// or scroll bounds disagree with the annotations the renderer emits.
+    #[test]
+    fn should_measure_old_side_local_comment_on_context_row() {
+        for (line, side) in [(3, LineSide::Old), (4, LineSide::New)] {
+            let (mut app, path) = context_row_app();
+            add_local_comment(&mut app, &path, line, side, "measured-note");
+            let _ = draw(&mut app);
+            assert_eq!(
+                app.total_lines(),
+                app.line_annotations.len(),
+                "height model disagrees with annotations for {side:?}"
+            );
+        }
+    }
+
+    /// Typing a new Old-side comment on a context row must show the input box
+    /// and place the terminal cursor in it (the New-side pass must not clobber
+    /// the cursor reported by the Old-side pass).
+    #[test]
+    fn should_show_input_and_cursor_for_old_side_comment_on_context_row() {
+        let (mut app, _path) = context_row_app();
+        app.diff_state.cursor_line = 1;
+        app.enter_comment_mode(false, Some((3, LineSide::Old)));
+        app.comment_buffer = "TYPED".to_string();
+        app.comment_cursor = app.comment_buffer.len();
+
+        let buf = draw(&mut app);
+        assert!(body_text(&buf).contains("TYPED"), "input box missing");
+        let (x, y) = app
+            .comment_cursor_screen_pos
+            .expect("cursor reported for Old-side input on context row");
+        assert_eq!(buf[(x - 1, y)].symbol(), "D");
+    }
+
     #[test]
     fn should_render_remote_comment_inline_in_side_by_side_diff() {
         // given
@@ -2648,6 +2308,21 @@ mod remote_comments_side_by_side_snapshot_tests {
             body.contains("[github @alice]"),
             "expected badge in side-by-side render:\n{body}"
         );
+    }
+
+    #[test]
+    fn should_render_remote_comment_outside_hunks_under_file_header_in_side_by_side() {
+        // given a thread on line 40 while the only hunk covers lines 1-2 (#823)
+        let mut app = make_pr_app();
+        app.forge_review_threads = vec![RemoteReviewThread {
+            line: Some(40),
+            ..thread()
+        }];
+        app.rebuild_annotations();
+        // then the thread renders, labelled with its line
+        let body = body_text(&draw(&mut app));
+        assert_eq!(body.matches("sbs hello").count(), 1, "in:\n{body}");
+        assert!(body.contains("L40"), "expected L40 label in:\n{body}");
     }
 
     #[test]
@@ -2670,18 +2345,20 @@ mod remote_comments_side_by_side_snapshot_tests {
             DiffLine {
                 origin: LineOrigin::Deletion,
                 content: left.to_string(),
-                raw_content: None,
                 old_lineno: Some(1),
                 new_lineno: None,
+                raw_content: None,
                 highlighted_spans: None,
+                stage: None,
             },
             DiffLine {
                 origin: LineOrigin::Addition,
                 content: right.to_string(),
-                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(1),
+                raw_content: None,
                 highlighted_spans: None,
+                stage: None,
             },
         ];
         let hunks = vec![DiffHunk {
@@ -2709,10 +2386,11 @@ mod remote_comments_side_by_side_snapshot_tests {
         let lines = vec![DiffLine {
             origin: LineOrigin::Deletion,
             content: left.to_string(),
-            raw_content: None,
             old_lineno: Some(1),
             new_lineno: None,
+            raw_content: None,
             highlighted_spans: None,
+            stage: None,
         }];
         let hunks = vec![DiffHunk {
             header: "@@ -1,1 +0,0 @@".to_string(),
@@ -2746,6 +2424,71 @@ mod remote_comments_side_by_side_snapshot_tests {
 
     fn char_at(buf: &Buffer, x: u16, y: u16) -> String {
         buf[(x, y)].symbol().to_string()
+    }
+
+    fn with_stages(mut file: DiffFile, del: StageState, add: StageState) -> DiffFile {
+        for line in &mut file.hunks[0].lines {
+            line.stage = match line.origin {
+                LineOrigin::Deletion => Some(del),
+                LineOrigin::Addition => Some(add),
+                LineOrigin::Context => None,
+            };
+        }
+        file
+    }
+
+    fn rows(buf: &Buffer) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| char_at(buf, x, y)).collect())
+            .collect()
+    }
+
+    #[test]
+    fn should_draw_stage_markers_in_both_gutters_wrapped_or_not() {
+        for wrap in [false, true] {
+            let mut app = make_pr_app();
+            app.diff_files = vec![with_stages(
+                diff_file_with_pair("gone", "fresh"),
+                StageState::Staged,
+                StageState::Unstaged,
+            )];
+            app.set_diff_wrap(wrap);
+            app.rebuild_annotations();
+
+            let rows = rows(&draw_sbs(&mut app, 120, 20));
+            let row = rows
+                .iter()
+                .find(|row| row.contains("gone"))
+                .expect("pair row");
+            assert!(row.contains("1●▌gone"), "wrap={wrap}: {row:?}");
+            assert!(row.contains("1○▌fresh"), "wrap={wrap}: {row:?}");
+        }
+    }
+
+    #[test]
+    fn should_draw_stage_markers_on_unpaired_lines() {
+        let mut app = make_pr_app();
+        app.diff_files = vec![with_stages(
+            diff_file_with_standalone_deletion("gone"),
+            StageState::Unstaged,
+            StageState::Staged,
+        )];
+        app.rebuild_annotations();
+        let rows = rows(&draw_sbs(&mut app, 120, 20));
+        assert!(rows.iter().any(|row| row.contains("1○▌gone")), "{rows:#?}");
+    }
+
+    #[test]
+    fn should_leave_the_stage_cell_blank_without_marks() {
+        let mut app = make_pr_app();
+        app.diff_files = vec![diff_file_with_pair("gone", "fresh")];
+        app.rebuild_annotations();
+        let rows = rows(&draw_sbs(&mut app, 120, 20));
+        let row = rows.iter().find(|row| row.contains("gone")).unwrap();
+        assert!(
+            row.contains("1 ▌gone") && row.contains("1 ▌fresh"),
+            "{row:?}"
+        );
     }
 
     #[test]
@@ -2850,6 +2593,74 @@ mod remote_comments_side_by_side_snapshot_tests {
     }
 
     #[test]
+    fn should_keep_comment_header_text_when_scrolled_in_side_by_side() {
+        let mut app = make_pr_app();
+        app.diff_files = vec![diff_file_with_pair(
+            &format!("0000LEFT{}", "L".repeat(100)),
+            &format!("0000RIGHT{}", "R".repeat(100)),
+        )];
+        app.set_diff_wrap(false);
+        app.rebuild_annotations();
+        let _ = draw_sbs(&mut app, 80, 20);
+        app.scroll_right(30);
+        app.enter_comment_mode(false, Some((1, LineSide::New)));
+        let buf = draw_sbs(&mut app, 80, 20);
+        assert_eq!(app.diff_state.scroll_x, 30);
+        let body = body_text(&buf);
+        assert!(body.contains("Esc:cancel)"), "{body}");
+    }
+
+    #[test]
+    fn should_keep_cjk_cells_aligned_to_column_width() {
+        let style = ratatui::style::Style::default();
+        for width in [10, 11] {
+            let spans = super::plain_cell_spans("界界界界界界界界界界", style, width, None);
+            let w: usize = spans.iter().map(|s| s.content.width()).sum();
+            assert_eq!(w, width, "{spans:?}");
+        }
+        let spans = super::plain_cell_spans("界a", style, 8, None);
+        let w: usize = spans.iter().map(|s| s.content.width()).sum();
+        assert_eq!(w, 8);
+    }
+
+    #[test]
+    fn should_keep_divider_and_right_column_with_vs16_and_cjk_at_zero_scroll() {
+        for glyph in ["\u{2764}\u{FE0F}", "界"] {
+            let mut app = make_pr_app();
+            let left = format!("0000{}", glyph.repeat(60));
+            app.diff_files = vec![diff_file_with_pair(&left, "0000RIGHT")];
+            app.set_diff_wrap(false);
+            app.rebuild_annotations();
+            let buf = draw_sbs(&mut app, 80, 20);
+            assert_eq!(app.diff_state.scroll_x, 0);
+            let row = (0..buf.area.height)
+                .find(|&y| {
+                    (0..buf.area.width)
+                        .map(|x| char_at(&buf, x, y))
+                        .collect::<String>()
+                        .contains("0000RIGHT")
+                })
+                .expect("right column clipped");
+            let lw = app.lineno_width();
+            let content_width = (78 - crate::app::sbs_overhead(lw) as usize) / 2;
+            let left_start = 1 + crate::app::sbs_left_gutter(lw);
+            let divider = left_start + content_width as u16 + 1;
+            assert_eq!(char_at(&buf, divider, row), "│", "{glyph}");
+        }
+    }
+
+    #[test]
+    fn should_pad_a_wide_glyph_split_by_horizontal_pan() {
+        let spans = vec![ratatui::text::Span::raw("界B界")];
+        let panned = super::pan_spans(&spans, 1, 4, ratatui::style::Style::default());
+        let text: String = panned.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, " B界");
+        let panned = super::pan_spans(&spans, 2, 3, ratatui::style::Style::default());
+        let text: String = panned.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "B界");
+    }
+
+    #[test]
     fn should_align_divider_on_wrapped_rows_in_side_by_side() {
         let long_left = "L".repeat(200);
         let mut app = make_pr_app();
@@ -2931,10 +2742,11 @@ mod remote_comments_side_by_side_snapshot_tests {
             .map(|(i, line)| DiffLine {
                 origin: LineOrigin::Context,
                 content: line.to_string(),
-                raw_content: None,
                 old_lineno: None,
                 new_lineno: Some(i as u32 + 1),
+                raw_content: None,
                 highlighted_spans: None,
+                stage: None,
             })
             .collect();
         let new_count = lines.len() as u32;
@@ -2994,12 +2806,13 @@ mod remote_comments_side_by_side_snapshot_tests {
     fn wrapping_diff_file(count: u32) -> DiffFile {
         let lines: Vec<DiffLine> = (1..=count)
             .map(|i| DiffLine {
-                raw_content: None,
                 origin: LineOrigin::Addition,
                 content: format!("line {i} {}", "x".repeat(200)),
                 old_lineno: None,
                 new_lineno: Some(i),
+                raw_content: None,
                 highlighted_spans: None,
+                stage: None,
             })
             .collect();
         let hunks = vec![DiffHunk {
@@ -3040,16 +2853,72 @@ mod remote_comments_side_by_side_snapshot_tests {
         );
     }
 
+    #[test]
+    fn minimal_ui_drops_the_frame_and_keeps_the_side_by_side_diff() {
+        use ratatui::style::{Color, Style};
+
+        let mut app = make_pr_app();
+        let highlight = Color::Rgb(9, 8, 7);
+        app.diff_files[0].hunks[0].lines[1].highlighted_spans =
+            Some(vec![(Style::default().fg(highlight), "second".to_string())]);
+        let path = app.diff_files[0].display_path().clone();
+        app.session
+            .files
+            .get_mut(&path)
+            .expect("file is registered")
+            .line_comments
+            .entry(2)
+            .or_default()
+            .push(crate::model::Comment::new(
+                "line note stays".to_string(),
+                crate::model::CommentType::from_id("note"),
+                Some(LineSide::New),
+            ));
+        app.show_file_list = true;
+        app.rebuild_annotations();
+
+        let _buffer = draw(&mut app);
+        assert_ne!(
+            app.diff_inner_area.unwrap().y,
+            app.diff_area.unwrap().y,
+            "side-by-side keeps its frame when minimal mode is off"
+        );
+
+        app.minimal_ui = true;
+        app.apply_minimal_ui_start();
+        let buffer = draw(&mut app);
+        let text = body_text(&buffer);
+        assert!(!text.contains("tuicr"), "{text}");
+        assert!(!text.contains("Overview"), "{text}");
+        assert!(text.contains("src/lib.rs"), "{text}");
+        assert!(text.contains("@@"), "{text}");
+        assert!(text.contains("line note stays"), "{text}");
+        assert_eq!(app.diff_inner_area, app.diff_area);
+        let (x, y) = (0..buffer.area.height)
+            .find_map(|y| {
+                (0..buffer.area.width).find_map(|x| {
+                    let matches = "second".chars().enumerate().all(|(offset, ch)| {
+                        buffer[(x + offset as u16, y)].symbol() == ch.to_string()
+                    });
+                    matches.then_some((x, y))
+                })
+            })
+            .expect("highlighted addition");
+        assert_eq!(buffer[(x, y)].fg, highlight);
+        assert!(!app.is_cursor_in_overview());
+    }
+
     /// Context at old 40-41 / new 50-51, a deleted line 42 replaced by new 52,
     /// then context at old 43 / new 53.
     fn relative_numbering_file() -> DiffFile {
         let line = |origin, content: &str, old_lineno, new_lineno| DiffLine {
-            raw_content: None,
             origin,
             content: content.to_string(),
             old_lineno,
             new_lineno,
+            raw_content: None,
             highlighted_spans: None,
+            stage: None,
         };
         let lines = vec![
             line(LineOrigin::Context, "alpha", Some(40), Some(50)),
@@ -3130,5 +2999,94 @@ mod remote_comments_side_by_side_snapshot_tests {
         let buffer = draw_sbs(&mut app, 160, 20);
         assert_eq!(gutter_numbers(&app, &buffer, bravo), vec![41, 51]);
         assert_eq!(gutter_numbers(&app, &buffer, changed), vec![1, 1]);
+    }
+
+    /// Both change bars of a syntax-colored pair sit on their row's background.
+    #[test]
+    fn should_paint_syntax_colored_columns_in_one_background() {
+        /// Top-left cell of the first occurrence of `needle` on screen.
+        fn locate(buffer: &Buffer, needle: &str) -> (u16, u16) {
+            for y in 0..buffer.area.height {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                if let Some(byte_idx) = row.find(needle) {
+                    return (row[..byte_idx].chars().count() as u16, y);
+                }
+            }
+            panic!("could not find {needle:?} in rendered buffer");
+        }
+
+        for wrap in [false, true] {
+            let mut app = make_pr_app();
+            app.theme = crate::theme::Theme::catppuccin_macchiato();
+            app.diff_files = vec![diff_file_with_pair("let total = 17;", "let total = 14;")];
+            app.set_diff_wrap(wrap);
+            app.rebuild_annotations();
+            app.color_visible_hunks(20);
+
+            let buffer = draw_sbs(&mut app, 160, 20);
+
+            let lines = &app.diff_files[0].hunks[0].lines;
+            assert!(lines.iter().all(|l| l.highlighted_spans.is_some()));
+            for (needle, bg) in [
+                ("let total = 17", app.theme.syntax_del_bg),
+                ("let total = 14", app.theme.syntax_add_bg),
+            ] {
+                let (text_x, y) = locate(&buffer, needle);
+                let bar_x = text_x - 1;
+                assert_eq!(buffer[(bar_x, y)].symbol(), "▌", "wrap={wrap} {needle}");
+                assert_eq!(buffer[(bar_x, y)].bg, bg, "wrap={wrap} {needle}: bar");
+                assert_eq!(buffer[(text_x, y)].bg, bg, "wrap={wrap} {needle}: text");
+            }
+        }
+    }
+
+    /// Top-left cell of the first occurrence of `needle` on screen.
+    fn find_cell(buffer: &Buffer, needle: &str) -> (u16, u16) {
+        let width = buffer.area.width;
+        for y in 0..buffer.area.height {
+            let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+            if let Some(byte_idx) = row.find(needle) {
+                return (row[..byte_idx].chars().count() as u16, y);
+            }
+        }
+        panic!("could not find {needle:?} in rendered buffer");
+    }
+
+    /// The background a changed word of `line` is expected to have.
+    fn word_emphasis_bg(app: &App, line: &DiffLine) -> Option<ratatui::style::Color> {
+        crate::ui::styles::word_emphasis_style(
+            &app.theme,
+            line.origin,
+            line.highlighted_spans.is_some(),
+        )
+        .bg
+    }
+
+    #[test]
+    fn should_emphasize_only_the_changed_word_on_both_sides() {
+        for wrap in [false, true] {
+            let mut app = make_pr_app();
+            app.diff_files = vec![diff_file_with_pair("let total = 17;", "let total = 14;")];
+            app.set_diff_wrap(wrap);
+            app.rebuild_annotations();
+            app.color_visible_hunks(20);
+
+            let buffer = draw_sbs(&mut app, 160, 20);
+
+            for (idx, needle) in [(0, "= 17;"), (1, "= 14;")] {
+                let line = &app.diff_files[0].hunks[0].lines[idx];
+                let emphasis = word_emphasis_bg(&app, line).expect("rgb theme blends");
+                let (x, y) = find_cell(&buffer, needle);
+                assert_ne!(buffer[(x, y)].bg, emphasis, "wrap={wrap} {needle}: `=`");
+                assert_eq!(
+                    buffer[(x + 2, y)].bg,
+                    emphasis,
+                    "wrap={wrap} {needle}: number"
+                );
+                assert_ne!(buffer[(x + 4, y)].bg, emphasis, "wrap={wrap} {needle}: `;`");
+            }
+        }
     }
 }

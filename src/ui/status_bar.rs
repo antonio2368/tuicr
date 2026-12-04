@@ -118,13 +118,13 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         format!(" {} ", chunks.join(" \u{00b7} "))
     };
-    let source_width = source_text.chars().count();
+    let source_width = source_text.width();
     let source_span = Span::styled(source_text, Style::default().fg(theme.fg_secondary));
 
     let (update_span, update_width) = match app.update_info.as_ref() {
         Some(info) if info.update_available => {
             let text = format!(" v{} available ", info.latest_version);
-            let width = text.chars().count();
+            let width = text.width();
             (
                 Span::styled(
                     text,
@@ -138,7 +138,7 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         }
         Some(info) if info.is_ahead => {
             let text = format!(" unreleased v{} ", info.current_version);
-            let width = text.chars().count();
+            let width = text.width();
             (
                 Span::styled(
                     text,
@@ -154,7 +154,7 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let total_width = area.width as usize;
-    let brand_width = brand.content.chars().count();
+    let brand_width = brand.content.width();
 
     // When the diff is the only pane it has no frame/title row, so fold the
     // current file name (left, after the brand) and its diff stats (right,
@@ -162,11 +162,7 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let sole = app.is_diff_sole_pane();
     let (stat_spans, stat_width): (Vec<Span>, usize) = if sole {
         let line = crate::ui::diff_view::diff_stat_title(app);
-        let w = line
-            .spans
-            .iter()
-            .map(|s| s.content.chars().count())
-            .sum::<usize>();
+        let w = line.spans.iter().map(|s| s.content.width()).sum::<usize>();
         (line.spans, w)
     } else {
         (Vec::new(), 0)
@@ -187,7 +183,7 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         let avail = total_width.saturating_sub(brand_width + right_width + 2);
         let label = crate::ui::diff_view::truncate_path_smart(&label, avail);
         let text = format!(" {label} ");
-        let width = text.chars().count();
+        let width = text.width();
         (
             Some(Span::styled(
                 text,
@@ -229,7 +225,7 @@ fn head_commit_label(app: &App) -> Option<String> {
         return None;
     }
     let head = app.vcs_info.head_commit.as_str();
-    (!head.is_empty()).then(|| head[..7.min(head.len())].to_string())
+    (!head.is_empty()).then(|| crate::slug::short_sha(head))
 }
 
 /// Suffix a working-tree label with the commit being diffed against.
@@ -254,7 +250,7 @@ fn header_source_chunk(app: &App) -> Option<String> {
         DiffSource::StagedAndUnstaged => Some(with_head_commit("staged + unstaged", app)),
         DiffSource::CommitRange(commits) => {
             if commits.len() == 1 {
-                Some(format!("commit {}", &commits[0][..7.min(commits[0].len())]))
+                Some(format!("commit {}", crate::slug::short_sha(&commits[0])))
             } else {
                 Some(
                     app.commit_selection_summary()
@@ -266,16 +262,17 @@ fn header_source_chunk(app: &App) -> Option<String> {
             if commits.len() == 1 {
                 Some(format!(
                     "staged + unstaged + commit {}",
-                    &commits[0][..7.min(commits[0].len())]
+                    crate::slug::short_sha(&commits[0])
                 ))
             } else {
                 Some(format!("staged + unstaged + {} commits", commits.len()))
             }
         }
+        DiffSource::Piped => Some("piped diff".to_string()),
         DiffSource::PullRequest(pr) => {
             let slug = pr.key.repository.display_name();
-            let trimmed_title = if pr.title.chars().count() > 60 {
-                let truncated: String = pr.title.chars().take(59).collect();
+            let trimmed_title = if pr.title.width() > 60 {
+                let truncated = crate::ui::text_utils::prefix_within_width(&pr.title, 59);
                 format!("{truncated}\u{2026}")
             } else {
                 pr.title.clone()
@@ -350,6 +347,7 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             InputMode::ThemePicker => " THEME ".to_string(),
             InputMode::AskPrompt | InputMode::AskBridgePicker => " ASK ".to_string(),
             InputMode::Answers => " ANSWERS ".to_string(),
+            InputMode::FilePicker => " FILES ".to_string(),
         };
 
         let mode_span = Span::styled(mode_str, styles::mode_style(theme));
@@ -361,6 +359,10 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             // still reads NORMAL; the hint is what tells the user Enter/Esc
             // are the way out.
             Cow::Borrowed("   \u{21b5} apply \u{00b7} esc cancel")
+        } else if app.file_picker_filtering() {
+            Cow::Borrowed(
+                "   \u{2191}/\u{2193} move \u{00b7} \u{21b5} open \u{00b7} esc cancel filter",
+            )
         } else if app.theme_picker_filtering() {
             Cow::Borrowed("   \u{21b5} apply filter \u{00b7} esc cancel filter")
         } else {
@@ -403,7 +405,7 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 InputMode::Help => Cow::Borrowed("   / search · n/N match · q/?/esc close"),
                 InputMode::MessageDetails => Cow::Borrowed("   j/k scroll · q/esc close"),
                 InputMode::Summary => {
-                    Cow::Borrowed("   j/k select \u{00b7} \u{21b5} jump \u{00b7} q/esc close")
+                    Cow::Borrowed("   j/k select · dd delete · ↵ jump · q/esc close")
                 }
                 InputMode::Answers => Cow::Borrowed(
                     "   j/k select \u{00b7} \u{21b5} jump \u{00b7} d remove \u{00b7} q/esc close",
@@ -431,6 +433,9 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 InputMode::AskBridgePicker => {
                     Cow::Borrowed("   j/k move \u{00b7} \u{21b5} ask and pin \u{00b7} esc cancel")
                 }
+                InputMode::FilePicker => Cow::Borrowed(
+                    "   j/k move \u{00b7} \u{21b5} open \u{00b7} / filter \u{00b7} esc cancel",
+                ),
             }
         };
         let hints_span = Span::styled(hints, Style::default().fg(theme.fg_secondary));
@@ -697,6 +702,7 @@ mod header_snapshot_tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use std::path::{Path, PathBuf};
+    use unicode_width::UnicodeWidthStr;
 
     struct NoopVcs {
         info: VcsInfo,
@@ -1046,6 +1052,7 @@ mod header_snapshot_tests {
             oid: oid.to_string(),
             short_oid: oid[..7.min(oid.len())].to_string(),
             summary: summary.to_string(),
+            body: None,
             author: "Alice".to_string(),
             timestamp: None,
         }
@@ -1105,12 +1112,18 @@ mod header_snapshot_tests {
             fake_pr_commit("b", "second"),
             fake_pr_commit("c", "first"),
         ];
+        app.review_commits = app
+            .pr_commits
+            .iter()
+            .map(crate::app::pr_commit_to_commit_info)
+            .collect();
         app.commit_selection_range = Some((0, 2));
         // when
         let buffer = draw_header(&app);
-        // then — no `N of M commits` subset label since the full range is selected
+        // then — no subset or single-commit label since the full range is selected
         let line = row_text(&buffer, 0);
         assert!(!line.contains(" of 3 commits"), "got: {line:?}");
+        assert!(!line.contains("commit "), "got: {line:?}");
     }
 
     #[test]
@@ -1118,12 +1131,18 @@ mod header_snapshot_tests {
         // given a single-commit PR — the selector is hidden, no label.
         let mut app = build_pr_app(pr_source(false, false));
         app.pr_commits = vec![fake_pr_commit("a", "only commit")];
+        app.review_commits = app
+            .pr_commits
+            .iter()
+            .map(crate::app::pr_commit_to_commit_info)
+            .collect();
         app.commit_selection_range = Some((0, 0));
         // when
         let buffer = draw_header(&app);
         // then
         let line = row_text(&buffer, 0);
         assert!(!line.contains(" of "), "got: {line:?}");
+        assert!(!line.contains("commit "), "got: {line:?}");
     }
 
     #[test]
@@ -1142,6 +1161,47 @@ mod header_snapshot_tests {
         let line = row_text(&buffer, 0);
         assert!(line.contains("agavra/tuicr#125"), "got: {line:?}");
     }
+    #[test]
+    fn should_not_clip_header_slug_when_title_is_wide() {
+        // given - a 12-character CJK title occupies 24 cells
+        let mut pr = pr_source(false, false);
+        pr.title = "\u{754c}".repeat(12);
+        let app = build_pr_app(pr);
+        let slug = app.session_slug().expect("pr session slug");
+        // when
+        let line = row_text(&draw_header(&app), 0);
+        // then - padding is computed in cells, so the right cluster survives
+        assert!(line.contains(&slug), "got: {line:?}");
+    }
+
+    #[test]
+    fn should_truncate_long_title_to_sixty_cells() {
+        // given - 40 wide characters are 80 cells but under 60 chars
+        let mut pr = pr_source(false, false);
+        pr.title = "\u{754c}".repeat(40);
+        let app = build_pr_app(pr);
+        // when
+        let chunk = super::header_source_chunk(&app).expect("pr chunk");
+        // then
+        assert!(chunk.contains('\u{2026}'));
+        let title = chunk.rsplit(" \u{00b7} ").next().unwrap();
+        assert!(title.width() <= 60, "{title:?}");
+    }
+
+    #[test]
+    fn should_truncate_vs16_title_to_sixty_cells() {
+        // given - each warning sign + VS16 is two cells; 40 of them are 80
+        let mut pr = pr_source(false, false);
+        pr.title = "\u{26a0}\u{fe0f}".repeat(40);
+        let app = build_pr_app(pr);
+        // when
+        let chunk = super::header_source_chunk(&app).expect("pr chunk");
+        // then
+        let title = chunk.rsplit(" \u{00b7} ").next().unwrap();
+        assert!(title.width() <= 60, "{title:?} is {} cells", title.width());
+        assert!(title.ends_with('\u{2026}'));
+    }
+
     fn build_local_app(diff_source: DiffSource, head_commit: &str) -> App {
         let vcs_info = VcsInfo {
             root_path: PathBuf::from("/repo"),

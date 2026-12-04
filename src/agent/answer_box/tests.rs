@@ -62,6 +62,7 @@ fn line(origin: LineOrigin, text: &str, old: Option<u32>, new: Option<u32>) -> D
         old_lineno: old,
         new_lineno: new,
         highlighted_spans: None,
+        stage: None,
     }
 }
 
@@ -172,6 +173,7 @@ fn app_with_answers() -> App {
             created_at: None,
             in_reply_to: None,
             url: "https://example.com/c1".into(),
+            is_draft: false,
         }],
     }];
     app.expand_gap(
@@ -523,6 +525,32 @@ fn the_navigator_has_one_row_per_box_and_jumps_to_it() {
     assert_eq!(app.agent_answer_idx_at_cursor(), Some(3));
 }
 
+/// `y` on a box and `<leader>i` copy through `clipboard_command`, like the
+/// other copies of the TUI.
+#[cfg(unix)]
+#[test]
+fn answer_and_id_copies_use_the_clipboard_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("clip.txt");
+    let mut app = app_with_answers();
+    app.clipboard_command = Some(format!("cat > '{}'", out.display()));
+    app.diff_state.cursor_line = answer_rows(&app, 0)[2];
+    assert!(app.copy_agent_answer_at_cursor());
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), DONE_TEXT);
+    assert_eq!(
+        app.message.as_ref().map(|m| m.content.as_str()),
+        Some("Answer copied to clipboard")
+    );
+
+    app.agent.name = Some("dunlin".to_string());
+    app.copy_agent_id();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "Use tuicr dunlin.");
+    assert_eq!(
+        app.message.as_ref().map(|m| m.content.as_str()),
+        Some("Copied: Use tuicr dunlin.")
+    );
+}
+
 #[test]
 fn y_copies_the_answer_on_a_box_only() {
     let mut app = app_with_answers();
@@ -702,18 +730,14 @@ fn answers_list_keys() {
 #[test]
 fn the_d_key_maps_to_remove_in_the_list() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-    let map = |c| crate::input::map_key_to_action(key(c), InputMode::Answers, ';');
-    assert_eq!(map('d'), Action::AnswersRemove);
-    assert_eq!(map('j'), Action::CursorDown(1));
-    assert_eq!(
-        crate::input::map_key_to_action(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            InputMode::Answers,
-            ';'
-        ),
-        Action::ExitMode
-    );
+    let mut app = app_with_answers();
+    app.input_mode = InputMode::Answers;
+    let map = |app: &App, code| {
+        crate::handler::map_normal_path_key(app, KeyEvent::new(code, KeyModifiers::NONE))
+    };
+    assert_eq!(map(&app, KeyCode::Char('d')), Action::AnswersRemove);
+    assert_eq!(map(&app, KeyCode::Char('j')), Action::CursorDown(1));
+    assert_eq!(map(&app, KeyCode::Esc), Action::ExitMode);
 }
 
 #[test]
@@ -726,6 +750,7 @@ fn answers_are_not_exported_or_saved() {
         &app.export,
         &app.forge_review_threads,
         None,
+        &crate::output::ExportDiff::default(),
     )
     .unwrap();
     assert!(export.contains("a local note"), "{export}");

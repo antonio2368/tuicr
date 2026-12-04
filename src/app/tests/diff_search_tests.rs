@@ -38,10 +38,11 @@ fn line(origin: LineOrigin, content: &str, old: Option<u32>, new: Option<u32>) -
     DiffLine {
         origin,
         content: content.to_string(),
-        raw_content: None,
         old_lineno: old,
         new_lineno: new,
+        raw_content: None,
         highlighted_spans: None,
+        stage: None,
     }
 }
 

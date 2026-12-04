@@ -4,5 +4,5 @@ pub mod remote_thread;
 pub mod review;
 
 pub use comment::{Comment, CommentType, LineRange, LineSide};
-pub use diff_types::{DiffFile, DiffHunk, DiffLine, FilePatch, FileStatus, LineOrigin};
+pub use diff_types::{DiffFile, DiffHunk, DiffLine, FilePatch, FileStatus, LineOrigin, StageState};
 pub use review::{ClearScope, ReviewSession, SessionDiffSource};
