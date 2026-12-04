@@ -119,6 +119,25 @@ pub(crate) fn app_with_lines() -> App {
     app
 }
 
+/// A GitHub PR source of `o/r#12` at `head`.
+pub(crate) fn pr_source(head: &str) -> DiffSource {
+    DiffSource::PullRequest(Box::new(crate::app::PullRequestDiffSource {
+        key: crate::forge::traits::PrSessionKey::new(
+            crate::forge::traits::ForgeRepository::github("github.com", "o", "r"),
+            12,
+            head,
+        ),
+        base_sha: "9f8e7d6c5b4a".to_string(),
+        title: "PR".to_string(),
+        url: "https://github.com/o/r/pull/12".to_string(),
+        head_ref_name: "feature".to_string(),
+        base_ref_name: "main".to_string(),
+        state: "OPEN".to_string(),
+        closed: false,
+        merged: false,
+    }))
+}
+
 fn index_of(app: &App, pred: impl Fn(&AnnotatedLine) -> bool) -> usize {
     app.line_annotations
         .iter()
@@ -453,6 +472,7 @@ fn readable_text_of_a_selection_with_a_thread() {
             pr: None,
         },
         checkout: Some("/home/u/x".to_string()),
+        end_text: None,
     };
 
     let text = readable_text(&identity(), Some(&place), "visual");

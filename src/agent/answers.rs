@@ -66,6 +66,9 @@ pub struct AnswerAnchor {
     pub line: Option<u32>,
     /// The side of `line` (`New` when the place is the file only).
     pub side: LineSide,
+    /// The source text of `line` when the question was asked. A box is
+    /// shown only while the line has this text (see [`Placement`]).
+    pub text: Option<String>,
 }
 
 impl AnswerAnchor {
@@ -79,8 +82,26 @@ impl AnswerAnchor {
             } else {
                 LineSide::New
             },
+            text: line.and(place.end_text.clone()),
         }
     }
+}
+
+/// Whether the box of an answer can be shown. Set at each build of the
+/// annotations (`App::prepare_answer_index`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Placement {
+    /// Same target, and the anchor line is in the diff with the same text
+    /// (or the answer is about the file only): a box after the anchor row.
+    #[default]
+    Inline,
+    /// The anchor line is not in the diff (no such file, the line in no
+    /// hunk and not in expanded context).
+    NotInDiff,
+    /// Another review target (another target, PR head or commit
+    /// selection), or the anchor line has another text now: a box would
+    /// sit under the wrong line.
+    Changed,
 }
 
 /// The pi session that got the question.
@@ -99,6 +120,9 @@ pub struct AgentAnswer {
     pub id: String,
     pub question: String,
     pub anchor: AnswerAnchor,
+    /// [`place::target_key`] when the question was asked.
+    pub target: String,
+    pub placement: Placement,
     /// `src/app.rs:120-124`.
     pub place_label: String,
     pub bridge: AnswerBridge,
@@ -188,6 +212,8 @@ impl AgentAnswer {
                 None => anchor.path.clone(),
             },
             anchor,
+            target: String::new(),
+            placement: Placement::Inline,
             bridge: AnswerBridge {
                 pid: 1,
                 name: "vega".to_string(),
@@ -417,6 +443,8 @@ impl App {
             id,
             question,
             anchor: AnswerAnchor::of_place(&pending.place),
+            target: place::target_key(self),
+            placement: Placement::Inline,
             place_label: pending.place.label(),
             bridge: AnswerBridge {
                 pid: bridge.pid,

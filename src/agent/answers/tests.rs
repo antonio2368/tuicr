@@ -115,7 +115,10 @@ fn answer(state: AnswerState) -> (AgentAnswer, mpsc::Sender<AskEvent>) {
             path: "src/lib.rs".to_string(),
             line: Some(11),
             side: LineSide::New,
+            text: Some("\tlet a = 2;".to_string()),
         },
+        target: String::new(),
+        placement: Placement::Inline,
         place_label: "src/lib.rs:11".to_string(),
         bridge: AnswerBridge {
             pid: 1,
@@ -210,6 +213,7 @@ fn partial_text_rebuilds_the_box_and_keeps_the_cursor_below() {
     let (mut first, tx) = answer(AnswerState::Sent);
     first.anchor.line = Some(10);
     app.agent_answers.push(first);
+    app.stamp_agent_answers();
     app.agent_answers_changed();
     let below = diff_row(&app, 3);
     app.diff_state.cursor_line = below;
@@ -385,8 +389,10 @@ fn leader_a_opens_the_prompt_and_enter_sends() {
             path: "src/lib.rs".to_string(),
             line: Some(11),
             side: LineSide::New,
+            text: Some("\tlet a = 2;".to_string()),
         }
     );
+    assert_eq!(answer.target, crate::agent::place::target_key(&app));
     assert_eq!(answer.bridge.name, "vega");
     assert_eq!(answer.bridge.pid, std::process::id());
 

@@ -114,8 +114,7 @@ impl App {
         let remote_index = self.build_remote_thread_index();
         // The inline boxes of the answers from pi (this fork), with their
         // rows at the current width.
-        let answer_index = self.agent_answer_index(None);
-        self.note_answer_layout(&answer_index);
+        let answer_index = self.prepare_answer_index();
         // Commit-selection filter: comments scoped to a commit outside the
         // current inline selection are hidden. `None` => no selector, show all.
         let commit_set = self.selected_commit_set();

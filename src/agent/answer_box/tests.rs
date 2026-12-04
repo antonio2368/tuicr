@@ -98,6 +98,7 @@ fn anchor(path: &str, line: Option<u32>, side: LineSide) -> AnswerAnchor {
         path: path.to_string(),
         line,
         side,
+        text: None,
     }
 }
 
@@ -243,6 +244,7 @@ fn app_with_answers() -> App {
         answer.asked_at = asked;
     }
     app.agent_answers = answers;
+    app.stamp_agent_answers();
     app.agent_answers_changed();
     app
 }
@@ -762,4 +764,81 @@ fn answers_are_not_exported_or_saved() {
     assert!(!saved.contains("cheaper"));
     assert!(!saved.contains("why is a 2 now?"));
     assert!(app.session.reply_comments.is_empty());
+}
+
+fn list_text(app: &App) -> String {
+    let (lines, _) = crate::agent::answers_view::list_lines(app, 100);
+    lines
+        .iter()
+        .map(|(line, _)| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_reload_that_shifts_the_anchor_line_hides_the_box() {
+    let mut app = app_with_answers();
+    assert!(!answer_rows(&app, 0).is_empty());
+    // `:e` after a line was added above line 11: line 11 is now another
+    // line, and `let a = 2;` moved to line 12.
+    let lib = app
+        .diff_files
+        .iter()
+        .position(|f| f.display_path() == Path::new("src/lib.rs"))
+        .unwrap();
+    app.diff_files[lib].hunks[0].lines = vec![
+        line(LineOrigin::Context, "fn x() {", Some(10), Some(10)),
+        line(LineOrigin::Deletion, "    let a = 1;", Some(11), None),
+        line(LineOrigin::Addition, "    // a new line", None, Some(11)),
+        line(LineOrigin::Addition, "    let a = 2;", None, Some(12)),
+        line(LineOrigin::Context, "}", Some(12), Some(13)),
+    ];
+    app.rebuild_annotations();
+    assert!(answer_rows(&app, 0).is_empty(), "not under the wrong line");
+    assert!(answer_rows(&app, 1).is_empty());
+    // The old side did not change: its box stays.
+    assert!(!answer_rows(&app, 2).is_empty());
+    let text = list_text(&app);
+    assert!(
+        text.contains("src/lib.rs:11 (not shown, the diff changed)"),
+        "{text}"
+    );
+
+    // Enter in the list stays there with the reason.
+    app.enter_answers_mode();
+    app.answers_jump_selected();
+    assert_eq!(app.input_mode, InputMode::Answers);
+    assert_eq!(
+        app.message.as_ref().map(|m| m.content.as_str()),
+        Some("answer not shown, the diff changed: src/lib.rs:11")
+    );
+}
+
+#[test]
+fn another_target_or_a_new_pr_head_hides_the_boxes() {
+    let mut app = app_with_answers();
+    assert!(!answer_rows(&app, 0).is_empty());
+    // Another target of the same repository.
+    app.diff_source = DiffSource::Staged;
+    app.rebuild_annotations();
+    assert!(shown_answers(&app).is_empty(), "{:?}", shown_answers(&app));
+    assert!(list_text(&app).contains("src/lib.rs:8 (not shown, the diff changed)"));
+    // Back to the target of the questions: the boxes come back.
+    app.diff_source = DiffSource::WorkingTree;
+    app.rebuild_annotations();
+    assert!(!answer_rows(&app, 0).is_empty());
+
+    // A PR: answers asked at one head are not shown after a push.
+    app.diff_source = crate::agent::place::tests::pr_source("1a2b3c4d5e6f");
+    app.stamp_agent_answers();
+    app.rebuild_annotations();
+    assert!(!answer_rows(&app, 0).is_empty());
+    app.diff_source = crate::agent::place::tests::pr_source("2b3c4d5e6f7a");
+    app.rebuild_annotations();
+    assert!(shown_answers(&app).is_empty());
 }

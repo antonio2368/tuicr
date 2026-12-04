@@ -73,6 +73,8 @@ pub struct AgentState {
     /// `(id, rows)` of each answer box when the annotations were last built
     /// (see `App::rebuild_for_answers`).
     pub answer_layout: Vec<(String, usize)>,
+    /// The IDs of all answers then, in answer order.
+    pub answer_ids: Vec<String>,
     /// The last redraw for an open question (see `App::poll_ask_events`).
     pub last_answer_redraw: Option<std::time::Instant>,
     /// The state of the `:answers` list.

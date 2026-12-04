@@ -201,12 +201,22 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
 
 ## 7. Answers
 
-- `App.agent_answers: Vec<AgentAnswer>`: `{id, question, anchor: {path, line, side}, place_label, bridge:
-  {pid, name, cwd}, state: sending | queued | sent | reading | answering | done | lost, text, reason,
-  asked_at}`. In memory only; kept across `:e` and reloads; never in the review session, so never exported,
+- `App.agent_answers: Vec<AgentAnswer>`: `{id, question, anchor: {path, line, side, text}, target,
+  placement, place_label, bridge: {pid, name, cwd}, state: sending | queued | sent | reading | answering |
+  done | lost, text, reason, asked_at}`. In memory only; kept across `:e` and reloads; never in the review session, so never exported,
   submitted or saved. (They are not comments: do not put them in `session.files` or `reply_comments`.)
-- The anchor is the last line of the place (`end`) on its side; a place without lines (the file only, a hunk
-  header) has `line: None` and the side `new`. `AgentAnswer::apply` ignores events after `done`/`lost`.
+- The anchor is the last line of the place (`end`) on its side, with the source text of that line
+  (`anchor.text`); a place without lines (the file only, a hunk header) has `line: None` and the side `new`.
+  `target` is `place::target_key` at the question: the checkout, the target text, the PR head and base, and
+  the selected commits.
+- **Placement** (`Placement`, set for each answer at each build of the annotations,
+  `App::prepare_answer_index`): `Inline` when the target key is the same and the diff has the anchor line
+  (in a hunk or expanded context) with the same text (a file-only answer: the same target is enough);
+  `NotInDiff` when the diff has no such line; `Changed` when the target key differs (another target, a new
+  PR head, another commit selection) or the line has another text (`:e` or the diff watch moved the lines).
+  Only `Inline` answers get a box, so a box never shows under the wrong line; the others are only in
+  `:answers`, marked `not shown in the diff` or `not shown, the diff changed`. Back on the target (and the
+  text) of the question, the box comes back. `AgentAnswer::apply` ignores events after `done`/`lost`.
   `App::remove_agent_answer(id)` / `App::clear_agent_answers()` drop answers; dropping an open question closes
   its connection (the bridge sees the close). `App::agent_answers_changed()` is the hook for a change of the
   answers (added, removed, new state or text); phase B1 only sets `agent.answers_dirty`, phase B2 rebuilds the
@@ -228,8 +238,8 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   answers of its old number and the new-side answers of its new number, in answer order, after every
   comment and thread of the row (a side-by-side pair row holds the deleted and the added line, so their
   boxes share the row). A file-only answer goes after the file comments of its file.
-- An answer whose anchor is not rendered (the file is gone, hidden by a filter or collapsed as reviewed, the
-  line in no hunk and no expanded context): no box, only in `:answers` (marked `not shown in the diff`).
+- An answer whose anchor is not rendered (not `Inline`, or its file is hidden by a filter or collapsed as
+  reviewed): no box, only in `:answers` (marked as above).
 - **Rebuild:** `App::agent_answers_changed()` rebuilds the annotations only when the layout (the ID and the
   row count of each box) changed; a change inside a box is only drawn again. The rebuild keeps the cursor,
   the top row of the view and a visual selection on the same logical rows (answer rows by answer ID and
@@ -242,7 +252,8 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   there (no diff line); `<leader>a` asks about the anchor place again.
 - `:answers` opens a full list (like `:summary`, `InputMode::Answers`): per answer the heading, the place,
   the question and the first 3 lines of the answer; `j`/`k` select, `g`/`G` first/last, `Enter` jumps to the
-  box (when it is not rendered the list stays with the warning `answer not shown in the diff: <place>`; in
+  box (when it is not rendered the list stays with the warning `answer not shown in the diff: <place>` or
+  `answer not shown, the diff changed: <place>`; in
   single-file view it first goes to the answer's file), `d` removes, `Esc`/`q` closes. `:answers clear`
   removes all (`Removed N answers`).
 - Help popup, `docs/KEYBINDINGS.md`, `README.md` and `AGENTS.md` list the keys, the commands and the module.

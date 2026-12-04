@@ -747,6 +747,7 @@ mod tests {
                     path: "src/lib.rs".to_string(),
                     line,
                     side: LineSide::New,
+                    text: None,
                 },
                 if id == "a3" {
                     AnswerState::Answering
@@ -767,6 +768,7 @@ mod tests {
             Some(2),
         )
         .expect("expand gap");
+        app.stamp_agent_answers();
         app
     }
 

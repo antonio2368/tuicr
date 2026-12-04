@@ -14,6 +14,7 @@ use ratatui::{
 };
 
 use super::answer_box::{ANSWER_ICON, heading_text, wrap_words};
+use super::answers::{AgentAnswer, Placement};
 use crate::app::{App, InputMode};
 use crate::input::Action;
 use crate::ui::styles;
@@ -76,7 +77,7 @@ pub fn list_lines(app: &App, width: usize) -> (Vec<ListLine>, Vec<(usize, usize)
         let mut place = vec![Span::raw("   "), Span::raw(answer.place_label.clone())];
         if !shown {
             place.push(Span::styled(
-                " (not shown in the diff)",
+                format!(" ({})", not_shown_reason(answer)),
                 styles::dim_style(theme),
             ));
         }
@@ -115,6 +116,14 @@ pub fn list_lines(app: &App, width: usize) -> (Vec<ListLine>, Vec<(usize, usize)
         lines.push((Line::default(), None));
     }
     (lines, ranges)
+}
+
+/// Why the box of an answer is not in the diff.
+fn not_shown_reason(answer: &AgentAnswer) -> &'static str {
+    match answer.placement {
+        Placement::Changed => "not shown, the diff changed",
+        Placement::Inline | Placement::NotInDiff => "not shown in the diff",
+    }
 }
 
 /// Draw the list in `area` (the place of the diff).
@@ -218,7 +227,11 @@ impl App {
         let Some(answer) = self.agent_answers.get(idx) else {
             return;
         };
-        let place = answer.place_label.clone();
+        let warning = format!(
+            "answer {}: {}",
+            not_shown_reason(answer),
+            answer.place_label
+        );
         let path = answer.anchor.path.clone();
         if self.agent_answer_box_row(idx).is_none() && self.is_single_file_view {
             // Single-file view shows one file: go to the answer's file.
@@ -231,7 +244,7 @@ impl App {
             }
         }
         if self.agent_answer_box_row(idx).is_none() {
-            self.set_warning(format!("answer not shown in the diff: {place}"));
+            self.set_warning(warning);
             return;
         }
         self.exit_answers_mode();

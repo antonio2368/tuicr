@@ -105,6 +105,10 @@ pub struct Place {
     pub thread: Option<PlaceThread>,
     pub source: PlaceSource,
     pub checkout: Option<String>,
+    /// The source text of the `end` line (the anchor of an answer, see
+    /// `AnswerAnchor`); `None` when the place has no lines.
+    #[serde(skip)]
+    pub end_text: Option<String>,
 }
 
 impl Place {
@@ -135,14 +139,6 @@ pub struct Identity {
 
 impl Identity {
     pub fn new(app: &App, name: &str, pid: u32, cwd: &Path) -> Self {
-        let target_detail = match &app.diff_source {
-            DiffSource::PullRequest(pr) => format!(
-                "(head {}, base {})",
-                short_sha(&pr.key.head_sha),
-                short_sha(&pr.base_sha)
-            ),
-            _ => String::new(),
-        };
         Self {
             name: name.to_string(),
             pid,
@@ -152,9 +148,48 @@ impl Identity {
                 .unwrap_or_default(),
             target: target_text(app),
             slug: app.session_slug().unwrap_or_default(),
-            target_detail,
+            target_detail: target_detail(app),
         }
     }
+}
+
+/// More about the target: `(head 1a2b3c4, base 9f8e7d6)` in PR mode.
+fn target_detail(app: &App) -> String {
+    match &app.diff_source {
+        DiffSource::PullRequest(pr) => format!(
+            "(head {}, base {})",
+            short_sha(&pr.key.head_sha),
+            short_sha(&pr.base_sha)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The review target that an answer belongs to (docs/AGENT_ASK.md section
+/// 7): the checkout, the target, the PR head and base, and the selected
+/// commits. Another target, a new PR head or another commit selection gives
+/// another key.
+pub fn target_key(app: &App) -> String {
+    let root = checkout(app).unwrap_or_default();
+    format!(
+        "{}\n{}\n{}\n{}",
+        root.display(),
+        source_text(app),
+        target_detail(app),
+        source(app).commits.join(",")
+    )
+}
+
+/// The source text of line `line` on `side` of the file `path` (a display
+/// path), when the diff shows it (in a hunk or in expanded context).
+pub fn line_text<'a>(app: &'a App, path: &str, side: LineSide, line: u32) -> Option<&'a str> {
+    let file_idx = app
+        .diff_files
+        .iter()
+        .position(|f| f.display_path().to_string_lossy() == path)?;
+    lines_in_range(app, file_idx, side, line, line)
+        .first()
+        .map(|(_, line)| line.source_content())
 }
 
 fn short_sha(sha: &str) -> &str {
@@ -195,6 +230,11 @@ pub fn target_text(app: &App) -> String {
     if app.input_mode == InputMode::CommitSelect && app.diff_files.is_empty() {
         return "target selector".to_string();
     }
+    source_text(app)
+}
+
+/// [`target_text`] of the diff source.
+fn source_text(app: &App) -> String {
     match &app.diff_source {
         DiffSource::WorkingTree => "working tree".to_string(),
         DiffSource::Staged => "staged changes".to_string(),
@@ -504,6 +544,7 @@ fn file_place(app: &App, file_idx: usize, kind: PlaceKind) -> Option<Place> {
         thread: None,
         source: source(app),
         checkout: checkout(app).map(|p| p.to_string_lossy().into_owned()),
+        end_text: None,
     })
 }
 
@@ -519,6 +560,11 @@ fn set_lines(place: &mut Place, side: LineSide, rows: &[&DiffLine]) {
         .map(|l| place_line(l))
         .collect();
     place.more_lines = rows.len().saturating_sub(MAX_PLACE_LINES);
+    place.end_text = rows
+        .iter()
+        .rev()
+        .find(|l| number_on(l, side).is_some() && number_on(l, side) == place.end)
+        .map(|l| l.source_content().to_string());
 }
 
 /// A place on `start..=end` of `side` in `file_idx` (a comment or a thread).

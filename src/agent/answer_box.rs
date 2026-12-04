@@ -20,7 +20,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::answers::{AgentAnswer, AnswerState, cut};
+use super::answers::{AgentAnswer, AnswerState, Placement, cut};
+use super::place;
 use crate::app::{AnnotatedLine, App};
 use crate::model::LineSide;
 use crate::theme::Theme;
@@ -366,12 +367,15 @@ impl App {
         .len()
     }
 
-    /// Where the boxes go. With `only`, only the answers of that display
-    /// path are indexed (the height of one file).
+    /// Where the boxes go: the answers whose [`Placement`] is `Inline`.
+    /// With `only`, only the answers of that display path are indexed (the
+    /// height of one file).
     pub fn agent_answer_index(&self, only: Option<&str>) -> AnswerIndex {
         let mut index = AnswerIndex::default();
         for (idx, answer) in self.agent_answers.iter().enumerate() {
-            if only.is_some_and(|path| path != answer.anchor.path) {
+            if answer.placement != Placement::Inline
+                || only.is_some_and(|path| path != answer.anchor.path)
+            {
                 continue;
             }
             let rows = self.agent_answer_rows(answer);
@@ -388,10 +392,58 @@ impl App {
         index
     }
 
-    /// Record the layout that `rebuild_annotations` built (see
-    /// [`App::agent_answers_changed`]).
-    pub(crate) fn note_answer_layout(&mut self, index: &AnswerIndex) {
+    /// The [`Placement`] of `answer` in the current diff.
+    fn answer_placement(&self, answer: &AgentAnswer, target: &str) -> Placement {
+        if answer.target != target {
+            return Placement::Changed;
+        }
+        let anchor = &answer.anchor;
+        let Some(line) = anchor.line else {
+            return Placement::Inline;
+        };
+        match place::line_text(self, &anchor.path, anchor.side, line) {
+            None => Placement::NotInDiff,
+            Some(text) if anchor.text.as_deref() == Some(text) => Placement::Inline,
+            Some(_) => Placement::Changed,
+        }
+    }
+
+    /// For `rebuild_annotations`: set the [`Placement`] of each answer in
+    /// the diff that is being built, record the layout (see
+    /// [`App::agent_answers_changed`]) and return the index.
+    pub(crate) fn prepare_answer_index(&mut self) -> AnswerIndex {
+        let target = place::target_key(self);
+        let placements: Vec<Placement> = self
+            .agent_answers
+            .iter()
+            .map(|answer| self.answer_placement(answer, &target))
+            .collect();
+        for (answer, placement) in self.agent_answers.iter_mut().zip(placements) {
+            answer.placement = placement;
+        }
+        let index = self.agent_answer_index(None);
+        self.agent.answer_ids = self.agent_answers.iter().map(|a| a.id.clone()).collect();
         self.agent.answer_layout = index.layout(&self.agent_answers);
+        index
+    }
+
+    /// Give the answers of a test the current target and the text of their
+    /// anchor lines, as if they were asked now.
+    #[cfg(test)]
+    pub(crate) fn stamp_agent_answers(&mut self) {
+        let target = place::target_key(self);
+        let texts: Vec<Option<String>> = self
+            .agent_answers
+            .iter()
+            .map(|a| {
+                let line = a.anchor.line?;
+                place::line_text(self, &a.anchor.path, a.anchor.side, line).map(str::to_string)
+            })
+            .collect();
+        for (answer, text) in self.agent_answers.iter_mut().zip(texts) {
+            answer.target = target.clone();
+            answer.anchor.text = text;
+        }
     }
 
     /// Rebuild the annotations after the answers changed, when a box was
@@ -399,15 +451,18 @@ impl App {
     /// view and a visual selection stay on the same logical rows, so a box
     /// that grows above the cursor does not move it to another line.
     pub(crate) fn rebuild_for_answers(&mut self) {
-        let layout = self.agent_answer_index(None).layout(&self.agent_answers);
-        if layout == self.agent.answer_layout {
+        let same_answers = self
+            .agent_answers
+            .iter()
+            .map(|a| &a.id)
+            .eq(self.agent.answer_ids.iter());
+        if same_answers
+            && self.agent_answer_index(None).layout(&self.agent_answers) == self.agent.answer_layout
+        {
             return;
         }
         let old = std::mem::take(&mut self.line_annotations);
-        let old_ids: Vec<String> = std::mem::take(&mut self.agent.answer_layout)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
+        let old_ids = std::mem::take(&mut self.agent.answer_ids);
         let cursor = self.diff_state.cursor_line;
         let top = self.diff_state.scroll_offset;
         let height = self.diff_state.viewport_height.max(1);

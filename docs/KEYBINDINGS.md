@@ -299,13 +299,16 @@ so they are never saved, exported or submitted.
 | `<leader>a` | Ask again about the same line |
 
 `:answers` lists all answers in place of the diff, also the ones whose line is not in
-the diff: the heading, the place, the question and the first lines of the answer.
+the diff: the heading, the place, the question and the first lines of the answer. A box
+shows only on the review target of its question and while its line has the same text, so
+after a reload that moved the lines, a new PR head or another target the answer is only in
+the list.
 
 | Key (`:answers`) | Action |
 |-----|--------|
 | `j` / `k` | Select the next / previous answer |
 | `g` / `G` | Select the first / last answer |
-| `Enter` | Jump to the box in the diff (`answer not shown in the diff: …` when it is not there) |
+| `Enter` | Jump to the box in the diff (`answer not shown in the diff: …` when it is not there, `answer not shown, the diff changed: …` when the target or the line changed) |
 | `d` | Remove the selected answer |
 | `Esc` / `q` | Close the list |
 
