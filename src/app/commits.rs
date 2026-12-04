@@ -61,12 +61,11 @@ impl App {
             && persisted.0 <= persisted.1
         {
             range = persisted;
-        } else if self.commit_selection_start == CommitSelectionStart::Oldest {
-            if let Some(oldest) =
+        } else if self.commit_selection_start == CommitSelectionStart::Oldest
+            && let Some(oldest) =
                 Self::initial_commit_range(CommitSelectionStart::Oldest, mapped.len())
-            {
-                range = oldest;
-            }
+        {
+            range = oldest;
         }
 
         self.commit_selection_range = Some(range);
