@@ -6,12 +6,14 @@
 //! review session, so they are never saved, exported or submitted, and a
 //! reload (`:e`) keeps them.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 
+use super::answer_box::BoxCache;
 use super::ask::{self, AskEvent, Connection};
 use super::bridges::{self, Bridge, Choice};
 use super::place::{self, Identity, Place};
@@ -132,14 +134,36 @@ pub struct AgentAnswer {
     /// Why it is `Lost`.
     pub reason: Option<String>,
     pub asked_at: DateTime<Local>,
+    /// The rows of the box (see `answer_box::BoxCache`).
+    pub(crate) box_cache: RefCell<Option<BoxCache>>,
     events: Option<Receiver<AskEvent>>,
     connection: Option<Connection>,
 }
 
 impl AgentAnswer {
     /// Apply one event. Events after `Done`/`Lost` are ignored. Returns true
-    /// when something changed.
+    /// when something changed (then the rows of the box are built again).
     pub fn apply(&mut self, event: AskEvent) -> bool {
+        let changed = self.apply_event(event);
+        if changed {
+            self.drop_box_cache();
+        }
+        changed
+    }
+
+    /// Drop the rows of the box (the text, the state or the theme changed).
+    pub fn drop_box_cache(&self) {
+        self.box_cache.take();
+    }
+
+    /// Set the text, as an event would (tests).
+    #[cfg(test)]
+    pub(crate) fn set_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.drop_box_cache();
+    }
+
+    fn apply_event(&mut self, event: AskEvent) -> bool {
         if !self.state.is_open() {
             return false;
         }
@@ -223,6 +247,7 @@ impl AgentAnswer {
             text: text.to_string(),
             reason: None,
             asked_at: Local::now(),
+            box_cache: RefCell::default(),
             events: None,
             connection: None,
         }
@@ -440,7 +465,8 @@ impl App {
         }
         let name = self.agent.name.clone().unwrap_or_default();
         let cwd = std::env::current_dir().unwrap_or_default();
-        let identity = Identity::new(self, &name, std::process::id(), &cwd);
+        // The readable text does not show the slug.
+        let identity = Identity::new(self, &name, std::process::id(), &cwd, String::new());
         let readable = place::readable_text(&identity, Some(&pending.place), &pending.mode);
         let text = ask::message_text(&id, &question, &name, &readable);
         let request = ask::ask_request(&id, &text, &name);
@@ -463,6 +489,7 @@ impl App {
             text: String::new(),
             reason: None,
             asked_at: Local::now(),
+            box_cache: RefCell::default(),
             events: Some(events),
             connection: Some(connection),
         });
@@ -475,10 +502,31 @@ impl App {
         self.agent_answers.iter().any(|a| a.state.is_open())
     }
 
+    /// True when the elapsed time of an open question is on screen: in
+    /// `:answers`, or when a row of an open question's box is in the view.
+    fn open_question_on_screen(&self) -> bool {
+        if self.input_mode == InputMode::Answers {
+            return true;
+        }
+        let top = self.diff_state.scroll_offset;
+        let end = top
+            .saturating_add(self.diff_state.viewport_height.max(1))
+            .min(self.line_annotations.len());
+        self.line_annotations
+            .get(top..end)
+            .unwrap_or_default()
+            .iter()
+            .any(|annotation| {
+                matches!(annotation, crate::app::AnnotatedLine::AgentAnswerLine { answer_idx, .. }
+                    if self.agent_answers.get(*answer_idx).is_some_and(|a| a.state.is_open()))
+            })
+    }
+
     /// Apply the events of all open questions. Returns true when the screen
-    /// must be drawn again: an event changed something, or a question is
-    /// open and the last redraw for it is [`OPEN_REDRAW_INTERVAL`] old (the
-    /// elapsed time in the heading moves on).
+    /// must be drawn again: an event changed something, or the box of an
+    /// open question is on screen and the last redraw for it is
+    /// [`OPEN_REDRAW_INTERVAL`] old (the elapsed time in the heading moves
+    /// on).
     pub fn poll_ask_events(&mut self) -> bool {
         self.poll_ask_events_at(Instant::now())
     }
@@ -524,6 +572,9 @@ impl App {
         }
         if !self.has_open_questions() {
             self.agent.last_answer_redraw = None;
+            return false;
+        }
+        if !self.open_question_on_screen() {
             return false;
         }
         match self.agent.last_answer_redraw {

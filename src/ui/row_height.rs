@@ -103,15 +103,13 @@ pub(crate) fn annotation_row_height(app: &App, idx: usize) -> usize {
             app.agent_answers
                 .get(*answer_idx)
                 .and_then(|answer| {
-                    crate::agent::answer_box::format_answer_box(
+                    crate::agent::answer_box::answer_box_row(
                         &app.theme,
                         answer,
-                        chrono::Local::now(),
                         width,
                         app.render_markdown,
+                        *row,
                     )
-                    .into_iter()
-                    .nth(*row)
                 })
                 .map_or(1, |line| formatted_line_height(line, viewport_width))
         }

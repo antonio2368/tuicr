@@ -138,7 +138,9 @@ pub struct Identity {
 }
 
 impl Identity {
-    pub fn new(app: &App, name: &str, pid: u32, cwd: &Path) -> Self {
+    /// `slug` is `App::session_slug` (the caller caches it: it opens the
+    /// repository).
+    pub fn new(app: &App, name: &str, pid: u32, cwd: &Path, slug: String) -> Self {
         Self {
             name: name.to_string(),
             pid,
@@ -147,7 +149,7 @@ impl Identity {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             target: target_text(app),
-            slug: app.session_slug().unwrap_or_default(),
+            slug,
             target_detail: target_detail(app),
         }
     }

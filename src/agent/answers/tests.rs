@@ -133,6 +133,7 @@ fn answer(state: AnswerState) -> (AgentAnswer, mpsc::Sender<AskEvent>) {
         text: String::new(),
         reason: None,
         asked_at: Local::now(),
+        box_cache: Default::default(),
         events: Some(rx),
         connection: None,
     };
@@ -189,6 +190,9 @@ fn an_open_question_redraws_only_every_500_ms_when_no_event_comes() {
     let mut app = app_with_lines();
     let (first, tx) = answer(AnswerState::Sent);
     app.agent_answers.push(first);
+    app.stamp_agent_answers();
+    app.agent_answers_changed();
+    app.diff_state.viewport_height = 40;
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
 
@@ -205,9 +209,23 @@ fn an_open_question_redraws_only_every_500_ms_when_no_event_comes() {
     assert!(!app.poll_ask_events_at(at(1050)));
     assert!(app.poll_ask_events_at(at(1100)));
 
+    // The box is not on screen: no redraw for the time.
+    let box_row = app
+        .line_annotations
+        .iter()
+        .rposition(|a| matches!(a, AnnotatedLine::AgentAnswerLine { .. }))
+        .unwrap();
+    app.diff_state.scroll_offset = box_row + 1;
+    assert!(!app.poll_ask_events_at(at(2000)));
+    // In `:answers` the heading of the open question is on screen.
+    app.enter_answers_mode();
+    assert!(app.poll_ask_events_at(at(2100)));
+    app.exit_answers_mode();
+    app.diff_state.scroll_offset = 0;
+
     // Done: no more redraws.
     tx.send(AskEvent::Answer("ok".to_string())).unwrap();
-    assert!(app.poll_ask_events_at(at(1150)));
+    assert!(app.poll_ask_events_at(at(2150)));
     assert!(!app.poll_ask_events_at(at(5000)));
 }
 

@@ -29,6 +29,44 @@ fn remove_files(base: &Path, pid: u32, name: &str) {
     registry::release_name(base, name, pid);
 }
 
+/// The session fields that `App::session_slug` is made of.
+type SlugKey = (
+    Option<crate::forge::traits::PrSessionKey>,
+    PathBuf,
+    Option<String>,
+    String,
+    crate::model::SessionDiffSource,
+    Option<Vec<String>>,
+);
+
+/// `App::session_slug`, computed again only when its session fields change:
+/// it opens the repository (a libgit2 discover) to find the remote, and
+/// [`Agent::publish`] runs after each redraw.
+#[derive(Default)]
+struct SlugCache(Option<(SlugKey, String)>);
+
+impl SlugCache {
+    fn get(&mut self, app: &App) -> String {
+        let s = &app.session;
+        let key = (
+            s.pr_session_key.clone(),
+            s.repo_path.clone(),
+            s.branch_name.clone(),
+            s.base_commit.clone(),
+            s.diff_source,
+            s.commit_range.clone(),
+        );
+        if let Some((cached, slug)) = &self.0
+            && *cached == key
+        {
+            return slug.clone();
+        }
+        let slug = app.session_slug().unwrap_or_default();
+        self.0 = Some((key, slug.clone()));
+        slug
+    }
+}
+
 struct Runtime {
     base: PathBuf,
     pid: u32,
@@ -40,6 +78,7 @@ struct Runtime {
     server: ServerHandle,
     /// The identity in the registry file now.
     written: Identity,
+    slug: SlugCache,
 }
 
 impl Runtime {
@@ -99,9 +138,10 @@ impl Agent {
         // The socket first: while it listens, the other instances see that
         // our name (claimed next) is in use.
         let cwd = std::env::current_dir().unwrap_or_default();
+        let mut slug = SlugCache::default();
         let snapshot = Arc::new(Mutex::new(build_snapshot(
             app,
-            Identity::new(app, "", pid, &cwd),
+            Identity::new(app, "", pid, &cwd, slug.get(app)),
         )));
         let (driver_tx, driver_rx) = mpsc::channel();
         let socket = registry::socket_path(base, pid);
@@ -121,7 +161,7 @@ impl Agent {
                 return Err(format!("cannot claim a tuicr ID: {e}"));
             }
         };
-        let identity = Identity::new(app, &name, pid, &cwd);
+        let identity = Identity::new(app, &name, pid, &cwd, slug.get(app));
         *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = build_snapshot(app, identity.clone());
         let runtime = Runtime {
             base: base.to_path_buf(),
@@ -133,6 +173,7 @@ impl Agent {
             driver_rx,
             server,
             written: identity.clone(),
+            slug,
         };
         if let Err(e) = registry::write_registry(base, &runtime.registry_entry(&identity)) {
             drop(runtime.server);
@@ -167,7 +208,8 @@ impl Agent {
         let Some(runtime) = &mut self.runtime else {
             return;
         };
-        let identity = Identity::new(app, &runtime.name, runtime.pid, &runtime.cwd);
+        let slug = runtime.slug.get(app);
+        let identity = Identity::new(app, &runtime.name, runtime.pid, &runtime.cwd, slug);
         if identity != runtime.written {
             let entry = runtime.registry_entry(&identity);
             if registry::write_registry(&runtime.base, &entry).is_ok() {
@@ -259,6 +301,20 @@ mod tests {
         agent.publish(&app);
         let entry = registry::read_registry(&registry::registry_path(&base, pid)).unwrap();
         assert_eq!(entry.target, "unstaged changes");
+
+        // The slug is computed again only when its session fields change.
+        let runtime = agent.runtime.as_mut().unwrap();
+        let key = runtime.slug.0.as_ref().unwrap().0.clone();
+        runtime.slug.0 = Some((key, "cached/slug".to_string()));
+        app.diff_state.cursor_line = 0;
+        agent.publish(&app);
+        let entry = registry::read_registry(&registry::registry_path(&base, pid)).unwrap();
+        assert_eq!(entry.slug, "cached/slug");
+        app.session.branch_name = Some("other".to_string());
+        agent.publish(&app);
+        let entry = registry::read_registry(&registry::registry_path(&base, pid)).unwrap();
+        assert_eq!(entry.slug, app.session_slug().unwrap_or_default());
+        assert_ne!(entry.slug, "cached/slug");
 
         agent.shutdown();
         assert!(!socket.exists());

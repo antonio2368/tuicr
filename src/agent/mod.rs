@@ -70,10 +70,8 @@ pub struct AgentState {
     /// Set when an answer was added, removed or changed (see
     /// `App::agent_answers_changed`).
     pub answers_dirty: bool,
-    /// `(id, rows)` of each answer box when the annotations were last built
-    /// (see `App::rebuild_for_answers`).
-    pub answer_layout: Vec<(String, usize)>,
-    /// The IDs of all answers then, in answer order.
+    /// The IDs of all answers, in answer order, when the annotations were
+    /// last built (see `App::rebuild_for_answers`).
     pub answer_ids: Vec<String>,
     /// The last redraw for an open question (see `App::poll_ask_events`).
     pub last_answer_redraw: Option<std::time::Instant>,

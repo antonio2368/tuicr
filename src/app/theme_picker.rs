@@ -28,6 +28,7 @@ impl App {
     pub(crate) fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
         self.pr_info_rows_cache.replace(None);
+        self.agent_answers.iter().for_each(|a| a.drop_box_cache());
     }
 
     /// `Esc` on the picker itself (not the filter draft): revert the live

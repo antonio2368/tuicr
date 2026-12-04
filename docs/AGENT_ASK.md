@@ -66,7 +66,8 @@ Requests over 1 MiB, bad JSON or an unknown `cmd`: `{"ok": false, "code": 2, "er
   - `pi` (a number, or a string of digits): when `<bridge dir>/<pid>.json` exists, that pi session becomes
     the **driver** (sent to the main thread over a channel; see 6).
 - The server never waits for the main loop: the main loop publishes a **snapshot** (`Arc<Mutex<..>>`) of
-  `mode`, `place` and `text` after each redraw (it is cheap; build it only when something changed if that is
+  `mode`, `place` and `text` after each redraw (it is cheap; the slug is cached until the session fields
+  that make it change, as `App::session_slug` opens the repository; build it only when something changed if that is
   easy). The server reads the snapshot.
 
 ### Place
@@ -190,7 +191,8 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   rebuilds the annotations when a box changes height, and returns true (redraw) when something changed.
   While a question is open and no event comes, it returns true at most every 500 ms
   (`OPEN_REDRAW_INTERVAL`), so the elapsed time in the box heading moves on without a redraw each
-  tick (50 ms).
+  tick (50 ms); only when the time is on screen: `:answers` is open, or a row of an open question's box is
+  in the view (`open_question_on_screen`). Else there is no redraw for the time.
 - When an answer is done or lost: message `pi vega answered: <question, cut>` / `pi vega: lost (<reason>)`.
 - Code: `src/agent/bridges.rs` (`live_bridges`, `choose` → `Choice::{Bridge, Ambiguous, None}`),
   `src/agent/ask.rs` (`new_question_id`, `message_text`, `spawn_client` → `(Receiver<AskEvent>, Connection)`),
@@ -241,8 +243,14 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   question as `> ` lines, then the answer rendered as markdown (`ui::markdown::render`, when
   `render_markdown`; else plain, word-wrapped), the text so far with ` …` while it comes. The box has the
   comment-box frame (`╭── … ╮`, `│`, `╰…╯`) in the colour of the comment boxes
-  (`styles::comment_border_style`); the heading of a lost answer is `message_warning_fg`. The rows are pre-wrapped to the comment width (from 20 cells on every row fits, below that the
-  height paths measure them).
+  (`styles::comment_border_style`); the heading of a lost answer is `message_warning_fg`. The rows are
+  pre-wrapped to the comment width (from 20 cells on every row fits, below that the height paths measure
+  them).
+- **Row cache:** the rows after the heading (they do not depend on the time) are built once per width and
+  markdown mode and kept on the answer (`answer_box::BoxCache` in `AgentAnswer::box_cache`):
+  `AgentAnswer::apply` drops them when an event changes the text or the state, `App::set_theme` when the
+  theme changes. The heading is built at each draw. So the row counts of the height paths (each cursor move,
+  each frame, each event) do not render markdown again.
 - **Placement:** `AnnotatedLine::AgentAnswerLine { file_idx, answer_idx, row }`. `App::agent_answer_index`
   maps each anchor to its boxes and their row counts; the annotation builder, both renderers and
   `file_render_body_height` ask it. A box goes after a rendered row (a diff line, a side-by-side row or an
@@ -252,8 +260,10 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   boxes share the row). A file-only answer goes after the file comments of its file.
 - An answer whose anchor is not rendered (not `Inline`, or its file is hidden by a filter or collapsed as
   reviewed): no box, only in `:answers` (marked as above).
-- **Rebuild:** `App::agent_answers_changed()` rebuilds the annotations only when the layout (the ID and the
-  row count of each box) changed; a change inside a box is only drawn again. The rebuild keeps the cursor,
+- **Rebuild:** `App::agent_answers_changed()` rebuilds the annotations only when an answer was added or
+  removed (the IDs of the last build, `agent.answer_ids`), or a box that is rendered (an `AgentAnswerLine`
+  in the annotations) has another row count now; a change inside a box is only drawn again, and a box that
+  is not rendered (not `Inline`, or in a collapsed or hidden file) never rebuilds. The rebuild keeps the cursor,
   the top row of the view and a visual selection on the same logical rows (answer rows by answer ID and
   row; a removed row maps to the nearest row above it), so a box that grows above the cursor does not
   move it.

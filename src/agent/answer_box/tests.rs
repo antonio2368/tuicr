@@ -388,7 +388,7 @@ fn a_box_comes_after_the_comments_and_threads_of_its_row() {
 fn rows_match_with_wrap_and_markdown_off() {
     let mut app = app_with_answers();
     app.render_markdown = false;
-    app.agent_answers[0].text = "word ".repeat(60);
+    app.agent_answers[0].set_text("word ".repeat(60));
     app.agent_answers_changed();
     for mode in [DiffViewMode::Unified, DiffViewMode::SideBySide] {
         let screen = render(&mut app, mode, 70, 200);
@@ -630,7 +630,7 @@ fn the_cursor_stays_on_its_row_when_a_box_above_grows() {
     let top_before = app.line_annotations[app.diff_state.scroll_offset].clone();
     let rows_before = answer_rows(&app, 1).len();
 
-    app.agent_answers[1].text = "It is\n\nlonger\n\nand longer".to_string();
+    app.agent_answers[1].set_text("It is\n\nlonger\n\nand longer");
     app.agent_answers_changed();
     assert!(answer_rows(&app, 1).len() > rows_before, "the box grew");
     let cursor = app.diff_state.cursor_line;
@@ -643,7 +643,8 @@ fn the_cursor_stays_on_its_row_when_a_box_above_grows() {
     // On a box row: the cursor stays on that row of the box.
     let on_box = answer_rows(&app, 1)[2];
     app.diff_state.cursor_line = on_box;
-    app.agent_answers[0].text.push_str("\n\nmore");
+    let more = format!("{}\n\nmore", app.agent_answers[0].text);
+    app.agent_answers[0].set_text(more);
     app.agent_answers_changed();
     assert!(matches!(
         app.line_annotations[app.diff_state.cursor_line],
@@ -656,7 +657,7 @@ fn the_cursor_stays_on_its_row_when_a_box_above_grows() {
 
     // A change that keeps the height does not rebuild.
     let annotations = app.line_annotations.clone();
-    app.agent_answers[1].text = "It is\n\nlonger\n\nand longes".to_string();
+    app.agent_answers[1].set_text("It is\n\nlonger\n\nand longes");
     app.agent.answers_dirty = false;
     app.agent_answers_changed();
     assert!(app.agent.answers_dirty);
@@ -841,4 +842,97 @@ fn another_target_or_a_new_pr_head_hides_the_boxes() {
     app.diff_source = crate::agent::place::tests::pr_source("2b3c4d5e6f7a");
     app.rebuild_annotations();
     assert!(shown_answers(&app).is_empty());
+}
+
+#[test]
+fn the_rows_of_a_box_are_built_once_until_the_answer_or_the_theme_changes() {
+    let mut app = app_with_answers();
+    app.diff_state.viewport_width = 100;
+    let rows = app.agent_answer_rows(&app.agent_answers[1]);
+    // A second count reuses the cached rows: a marker in the cache shows it.
+    let width = app.diff_state.viewport_width.saturating_sub(1);
+    *app.agent_answers[1].box_cache.borrow_mut() = Some(BoxCache {
+        width,
+        render_markdown: app.render_markdown,
+        rows: vec![Line::from("cached"); 40],
+    });
+    assert_eq!(app.agent_answer_rows(&app.agent_answers[1]), 41);
+    // Another width builds them again.
+    app.diff_state.viewport_width += 7;
+    assert_ne!(app.agent_answer_rows(&app.agent_answers[1]), 41);
+    app.diff_state.viewport_width -= 7;
+    assert_eq!(app.agent_answer_rows(&app.agent_answers[1]), rows);
+
+    // An event that changes the text drops them.
+    *app.agent_answers[1].box_cache.borrow_mut() = Some(BoxCache {
+        width,
+        render_markdown: app.render_markdown,
+        rows: vec![Line::from("cached"); 40],
+    });
+    assert!(
+        app.agent_answers[1].apply(crate::agent::ask::AskEvent::Partial(
+            "It is fine".to_string()
+        ))
+    );
+    assert_eq!(app.agent_answer_rows(&app.agent_answers[1]), rows);
+
+    // A new theme drops them too.
+    *app.agent_answers[1].box_cache.borrow_mut() = Some(BoxCache {
+        width,
+        render_markdown: app.render_markdown,
+        rows: vec![Line::from("cached"); 40],
+    });
+    app.set_theme(crate::theme::Theme::light());
+    assert_eq!(app.agent_answer_rows(&app.agent_answers[1]), rows);
+}
+
+#[test]
+fn a_box_that_is_not_rendered_does_not_rebuild_the_annotations() {
+    let mut app = app_with_answers();
+    // Collapse `src/lib.rs`: its boxes (answer 1 is open) are not rendered.
+    let lib = app
+        .diff_files
+        .iter()
+        .position(|f| f.display_path() == Path::new("src/lib.rs"))
+        .unwrap();
+    let toggle = |app: &mut App| {
+        app.diff_state.current_file_idx = lib;
+        app.diff_state.cursor_line = app
+            .line_annotations
+            .iter()
+            .position(|a| matches!(a, AnnotatedLine::FileHeader { file_idx } if *file_idx == lib))
+            .unwrap();
+        assert!(app.toggle_file_collapse());
+    };
+    toggle(&mut app);
+    assert!(answer_rows(&app, 1).is_empty());
+    // A marker row that a build never puts last: a rebuild drops it.
+    app.line_annotations
+        .push(AnnotatedLine::ReviewCommentsHeader);
+    assert!(
+        app.agent_answers[1].apply(crate::agent::ask::AskEvent::Partial(
+            "It is\n\nmuch\n\nlonger\n\nnow".to_string()
+        ))
+    );
+    app.agent_answers_changed();
+    assert_eq!(
+        app.line_annotations.last(),
+        Some(&AnnotatedLine::ReviewCommentsHeader)
+    );
+    // A rendered box that grows rebuilds.
+    toggle(&mut app);
+    let rows = answer_rows(&app, 1).len();
+    app.line_annotations
+        .push(AnnotatedLine::ReviewCommentsHeader);
+    assert!(
+        app.agent_answers[1].apply(crate::agent::ask::AskEvent::Partial(
+            "It is\n\nmuch\n\nlonger\n\nnow\n\nand more".to_string()
+        ))
+    );
+    app.agent_answers_changed();
+    assert_ne!(
+        app.line_annotations.last(),
+        Some(&AnnotatedLine::ReviewCommentsHeader)
+    );
+    assert!(answer_rows(&app, 1).len() > rows);
 }

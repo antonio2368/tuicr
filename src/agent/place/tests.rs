@@ -542,7 +542,13 @@ fn a_pr_without_a_local_checkout_names_no_root() {
     app.vcs_info.root_path = PathBuf::from("forge:github.com/o/r");
     app.diff_source = pr_source("1a2b3c4d5e6f");
     assert_eq!(checkout(&app), None);
-    let id = Identity::new(&app, "dunlin", 1, Path::new("/home/u/elsewhere"));
+    let id = Identity::new(
+        &app,
+        "dunlin",
+        1,
+        Path::new("/home/u/elsewhere"),
+        String::new(),
+    );
     assert_eq!(id.repo_root, "");
     app.diff_state.cursor_line = diff_row(&app, 2);
     let place = place(&app).expect("a place");

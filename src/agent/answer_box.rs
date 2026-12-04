@@ -133,28 +133,58 @@ fn line_width(line: &Line<'_>) -> usize {
     line.spans.iter().map(|s| s.content.width()).sum()
 }
 
-/// The rows of the inline box of `answer` (without the cursor column).
-/// `width` is the comment width (the viewport width minus the cursor
-/// column); from [`MIN_FITTING_WIDTH`] on, every row is narrower than it.
-///
-/// The row count does not depend on `now` (it only changes the heading).
-pub fn format_answer_box(
+/// The rows of a box after its heading at one width and markdown mode.
+/// Kept on the answer (`AgentAnswer::box_cache`) until the text or the
+/// state changes (`AgentAnswer::apply`) or the theme changes
+/// (`App::set_theme`): the height paths ask for the rows of every box at
+/// each cursor move and each frame, and markdown rendering is expensive.
+#[derive(Debug)]
+pub struct BoxCache {
+    width: usize,
+    render_markdown: bool,
+    rows: Vec<Line<'static>>,
+}
+
+fn border_style(theme: &Theme) -> Style {
+    // The same outline as the comment boxes.
+    crate::ui::styles::comment_border_style(theme, theme.fg_primary)
+}
+
+/// The heading row: `╭── 🧭 vega · 12:04 · reading 0:42 ────`. Only a lost
+/// answer gets the warning colour, on its heading.
+fn heading_row(
     theme: &Theme,
     answer: &AgentAnswer,
     now: DateTime<Local>,
     width: usize,
-    render_markdown: bool,
-) -> Vec<Line<'static>> {
-    let lost = answer.state == AnswerState::Lost;
-    // The same outline as the comment boxes; only a lost answer gets the
-    // warning colour, on its heading.
-    let border = crate::ui::styles::comment_border_style(theme, theme.fg_primary);
-    let badge = if lost {
+) -> Line<'static> {
+    let border = border_style(theme);
+    let badge = if answer.state == AnswerState::Lost {
         border.fg(theme.message_warning_fg)
     } else {
         border
     }
     .add_modifier(Modifier::BOLD);
+    let room = width.saturating_sub(TOP_PREFIX_WIDTH + ANSWER_ICON.width() + 3);
+    let heading = fit(&heading_text(answer, now), room);
+    let used = TOP_PREFIX_WIDTH + ANSWER_ICON.width() + 1 + heading.width() + 1;
+    let fill = width.saturating_sub(used + 1).min(20);
+    Line::from(vec![
+        Span::styled(TOP_PREFIX, border),
+        Span::styled(format!("{ANSWER_ICON} {heading} "), badge),
+        Span::styled("─".repeat(fill), border),
+    ])
+}
+
+/// The rows after the heading: the question, the answer so far, the
+/// bottom border. They do not depend on the time.
+fn body_rows(
+    theme: &Theme,
+    answer: &AgentAnswer,
+    width: usize,
+    render_markdown: bool,
+) -> Vec<Line<'static>> {
+    let border = border_style(theme);
     let question_style = Style::default()
         .fg(theme.fg_secondary)
         .add_modifier(Modifier::ITALIC);
@@ -163,18 +193,6 @@ pub fn format_answer_box(
     let content_width = width.saturating_sub(BORDER_PREFIX_WIDTH + 2).max(1);
 
     let mut out = Vec::new();
-
-    // Heading: `╭── 🧭 vega · 12:04 · reading 0:42 ────`.
-    let room = width.saturating_sub(TOP_PREFIX_WIDTH + ANSWER_ICON.width() + 3);
-    let heading = fit(&heading_text(answer, now), room);
-    let used = TOP_PREFIX_WIDTH + ANSWER_ICON.width() + 1 + heading.width() + 1;
-    let fill = width.saturating_sub(used + 1).min(20);
-    out.push(Line::from(vec![
-        Span::styled(TOP_PREFIX, border),
-        Span::styled(format!("{ANSWER_ICON} {heading} "), badge),
-        Span::styled("─".repeat(fill), border),
-    ]));
-
     // The question, as a quote.
     for row in wrap_words(answer.question.trim(), content_width.saturating_sub(2)) {
         out.push(Line::from(vec![
@@ -203,7 +221,7 @@ pub fn format_answer_box(
             Some(last) if line_width(last) + 2 <= content_width => last.spans.push(dots),
             _ => body.push(Line::from(Span::styled("…", styles::dim_style(theme)))),
         }
-    } else if body.is_empty() && !lost {
+    } else if body.is_empty() && answer.state != AnswerState::Lost {
         body.push(Line::from(Span::styled(
             "(empty answer)",
             styles::dim_style(theme),
@@ -220,6 +238,64 @@ pub fn format_answer_box(
         border,
     )));
     out
+}
+
+/// Run `f` on the cached [`body_rows`] of `answer` (built when the cache
+/// is empty or for another width or markdown mode).
+fn with_body_rows<R>(
+    theme: &Theme,
+    answer: &AgentAnswer,
+    width: usize,
+    render_markdown: bool,
+    f: impl FnOnce(&[Line<'static>]) -> R,
+) -> R {
+    let mut cache = answer.box_cache.borrow_mut();
+    let fresh = cache
+        .as_ref()
+        .is_some_and(|c| c.width == width && c.render_markdown == render_markdown);
+    if !fresh {
+        *cache = Some(BoxCache {
+            width,
+            render_markdown,
+            rows: body_rows(theme, answer, width, render_markdown),
+        });
+    }
+    f(cache.as_ref().map_or(&[], |c| c.rows.as_slice()))
+}
+
+/// The rows of the inline box of `answer` (without the cursor column).
+/// `width` is the comment width (the viewport width minus the cursor
+/// column); from [`MIN_FITTING_WIDTH`] on, every row is narrower than it.
+///
+/// The row count does not depend on `now` (it only changes the heading).
+pub fn format_answer_box(
+    theme: &Theme,
+    answer: &AgentAnswer,
+    now: DateTime<Local>,
+    width: usize,
+    render_markdown: bool,
+) -> Vec<Line<'static>> {
+    let mut out = vec![heading_row(theme, answer, now, width)];
+    with_body_rows(theme, answer, width, render_markdown, |rows| {
+        out.extend_from_slice(rows)
+    });
+    out
+}
+
+/// Row `row` of [`format_answer_box`], without building the others.
+pub fn answer_box_row(
+    theme: &Theme,
+    answer: &AgentAnswer,
+    width: usize,
+    render_markdown: bool,
+    row: usize,
+) -> Option<Line<'static>> {
+    match row.checked_sub(1) {
+        None => Some(heading_row(theme, answer, Local::now(), width)),
+        Some(row) => with_body_rows(theme, answer, width, render_markdown, |rows| {
+            rows.get(row).cloned()
+        }),
+    }
 }
 
 /// The answers of one file: per anchor `(line, side)` and the file-only
@@ -278,21 +354,6 @@ impl AnswerIndex {
             return None;
         }
         self.by_file.get(path.to_string_lossy().as_ref())
-    }
-
-    /// `(id, rows)` of every indexed answer, in answer order: the layout
-    /// that the annotations were built for.
-    fn layout(&self, answers: &[AgentAnswer]) -> Vec<(String, usize)> {
-        let mut rows: Vec<(usize, usize)> = self
-            .by_file
-            .values()
-            .flat_map(|f| f.lines.values().flatten().chain(&f.file_only))
-            .copied()
-            .collect();
-        rows.sort_unstable();
-        rows.into_iter()
-            .filter_map(|(idx, rows)| Some((answers.get(idx)?.id.clone(), rows)))
-            .collect()
     }
 }
 
@@ -357,14 +418,8 @@ pub fn append_answer_boxes<'a>(
 impl App {
     /// The rows of the inline box of `answer` at the current width.
     pub fn agent_answer_rows(&self, answer: &AgentAnswer) -> usize {
-        format_answer_box(
-            &self.theme,
-            answer,
-            Local::now(),
-            self.diff_state.viewport_width.saturating_sub(1),
-            self.render_markdown,
-        )
-        .len()
+        let width = self.diff_state.viewport_width.saturating_sub(1);
+        1 + with_body_rows(&self.theme, answer, width, self.render_markdown, <[_]>::len)
     }
 
     /// Where the boxes go: the answers whose [`Placement`] is `Inline`.
@@ -409,8 +464,8 @@ impl App {
     }
 
     /// For `rebuild_annotations`: set the [`Placement`] of each answer in
-    /// the diff that is being built, record the layout (see
-    /// [`App::agent_answers_changed`]) and return the index.
+    /// the diff that is being built, record the answer IDs (see
+    /// [`App::rebuild_for_answers`]) and return the index.
     pub(crate) fn prepare_answer_index(&mut self) -> AnswerIndex {
         let target = place::target_key(self);
         let placements: Vec<Placement> = self
@@ -421,10 +476,8 @@ impl App {
         for (answer, placement) in self.agent_answers.iter_mut().zip(placements) {
             answer.placement = placement;
         }
-        let index = self.agent_answer_index(None);
         self.agent.answer_ids = self.agent_answers.iter().map(|a| a.id.clone()).collect();
-        self.agent.answer_layout = index.layout(&self.agent_answers);
-        index
+        self.agent_answer_index(None)
     }
 
     /// Give the answers of a test the current target and the text of their
@@ -446,8 +499,24 @@ impl App {
         }
     }
 
-    /// Rebuild the annotations after the answers changed, when a box was
-    /// added, removed or changed its height. The cursor, the top of the
+    /// `(answer_idx, rows)` of each box in the annotations.
+    fn rendered_boxes(&self) -> Vec<(usize, usize)> {
+        let mut boxes: Vec<(usize, usize)> = Vec::new();
+        for annotation in &self.line_annotations {
+            let AnnotatedLine::AgentAnswerLine { answer_idx, .. } = annotation else {
+                continue;
+            };
+            match boxes.last_mut() {
+                Some((idx, rows)) if idx == answer_idx => *rows += 1,
+                _ => boxes.push((*answer_idx, 1)),
+            }
+        }
+        boxes
+    }
+
+    /// Rebuild the annotations after the answers changed, when an answer
+    /// was added or removed, or a rendered box changed its height (a box
+    /// that is not rendered never rebuilds). The cursor, the top of the
     /// view and a visual selection stay on the same logical rows, so a box
     /// that grows above the cursor does not move it to another line.
     pub(crate) fn rebuild_for_answers(&mut self) {
@@ -456,9 +525,14 @@ impl App {
             .iter()
             .map(|a| &a.id)
             .eq(self.agent.answer_ids.iter());
-        if same_answers
-            && self.agent_answer_index(None).layout(&self.agent_answers) == self.agent.answer_layout
-        {
+        let same_heights = || {
+            self.rendered_boxes().iter().all(|&(idx, rows)| {
+                self.agent_answers
+                    .get(idx)
+                    .is_some_and(|answer| self.agent_answer_rows(answer) == rows)
+            })
+        };
+        if same_answers && same_heights() {
             return;
         }
         let old = std::mem::take(&mut self.line_annotations);
