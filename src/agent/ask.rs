@@ -77,6 +77,12 @@ fn first_event(value: &Value) -> AskEvent {
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("the bridge refused the question");
+        // A bridge from before the tuicr client accepts only `[nvtour ask ...]`.
+        if error.contains("must start with the marker") {
+            return AskEvent::Lost(
+                "the pi bridge is too old for tuicr: run /reload in that pi".to_string(),
+            );
+        }
         AskEvent::Lost(format!("refused: {error}"))
     }
 }
@@ -308,6 +314,21 @@ pub fn spawn_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_bridge_refusal_says_to_reload_pi() {
+        let old = serde_json::json!({"ok": false, "code": 2,
+            "error": "the text must start with the marker of its ID and have a question"});
+        match first_event(&old) {
+            AskEvent::Lost(reason) => assert!(reason.contains("/reload"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        let other = serde_json::json!({"ok": false, "error": "question a1 is open already"});
+        match first_event(&other) {
+            AskEvent::Lost(reason) => assert_eq!(reason, "refused: question a1 is open already"),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn the_id_is_a_and_six_hex_digits() {
