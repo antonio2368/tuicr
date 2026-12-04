@@ -65,8 +65,12 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
     let in_pr_mode = matches!(app.diff_source, DiffSource::PullRequest(_));
 
+    let brand_text = match app.agent.name.as_deref() {
+        Some(name) => format!(" tuicr {name} "),
+        None => " tuicr ".to_string(),
+    };
     let brand = Span::styled(
-        " tuicr ",
+        brand_text,
         Style::default()
             .fg(theme.fg_primary)
             .add_modifier(Modifier::BOLD),

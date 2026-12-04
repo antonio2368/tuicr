@@ -1512,6 +1512,8 @@ pub struct App {
     pub path_filter: Option<String>,
     /// Resolved `[export]` settings shaping the generated review markdown.
     pub export: ExportConfig,
+    /// Agent integration of this fork: the tuicr ID and the driver.
+    pub agent: crate::agent::AgentState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

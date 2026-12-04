@@ -21,6 +21,8 @@ Related references: [CONFIG.md](CONFIG.md) for the config file and themes,
 | `tuicr review add` | Add a local draft comment to a session (`--reply-to` answers a remote thread) |
 | `tuicr review comments` (`tuicr review get`) | Print a session's comments |
 | `tuicr update [VERSION]` | Update the installed binary |
+| `tuicr where [--id ID] [--json]` | Print the place under the cursor of a running tuicr (Unix only; for agents) |
+| `tuicr attach [ID]` | Pin a running tuicr for the current directory (Unix only) |
 
 `mr` is an alias of `pr`, and `get` an alias of `comments`; they behave
 identically. `<target>` accepts a bare `<number>`, `<owner/repo#N>`, or a PR
@@ -29,6 +31,16 @@ URL.
 `tuicr update` takes an optional SemVer version to install a specific release,
 including an older known-good one. It only accepts a version number — there is
 no `latest` keyword; omit the argument to get the newest release.
+
+`tuicr where` and `tuicr attach` talk to a running TUI over its socket in
+`$XDG_RUNTIME_DIR/tuicr` (else `~/.cache/tuicr`). Each interactive TUI has an ID,
+a bird name shown in its header (` tuicr dunlin `). The instance is the one
+named by `--id` / `ID`; else the one pinned for the current directory by
+`tuicr attach`; else the only one that runs; else the one whose checkout or
+working directory contains the current directory (the deepest one). `where`
+prints the file, the lines and the hunk under the cursor (or the visual
+selection) as text, or the whole JSON answer with `--json`. `attach` prints
+`attached to tuicr <ID> (<cwd>, <target>)`. See [AGENT_ASK.md](AGENT_ASK.md).
 
 There is no `tuicr help` subcommand. Use `-h` / `--help`, which also works per
 command (`tuicr review add --help`).
@@ -118,7 +130,7 @@ Editors and viewers can use it to hand off the line the user is looking at.
 `--revisions` accepts leading hyphens, so revsets like `-r -3` reach the VCS
 rather than being read as another flag.
 
-TUI flags cannot be mixed with `review` or `update`, which do not open a TUI:
+TUI flags cannot be mixed with `review`, `update`, `where` or `attach`, which do not open a TUI:
 
 ```bash
 tuicr --stdout review list
@@ -141,6 +153,8 @@ out to.
 | `GERRIT_URL` | Gerrit server root; also identifies Gerrit remotes on otherwise neutral hostnames. See [GERRIT.md](GERRIT.md) |
 | `GERRIT_USERNAME`, `GERRIT_PASSWORD` | Gerrit REST API credentials. `GERRIT_PASSWORD` must be an HTTP password, not the account password |
 | `TUICR_GLAB_DEBUG` | Log `glab` invocations for debugging. See [GITLAB.md](GITLAB.md) |
+| `XDG_RUNTIME_DIR` | Directory of the TUI sockets for `tuicr where` (`$XDG_RUNTIME_DIR/tuicr`, else `~/.cache/tuicr`) and of the pi bridges (`$XDG_RUNTIME_DIR/nvtour/pi`) |
+| `NVTOUR_PI` | Pid of the pi session that runs `tuicr where`; set by the nvtour pi bridge. The TUI takes that session as its driver |
 | `TMUX`, `ZELLIJ`, `SSH_TTY` | Detected to choose a clipboard path — OSC 52 over SSH, `tmux load-buffer` inside tmux |
 | `XDG_SESSION_TYPE` | Picks `wl-copy` on Wayland or `xclip` on X11 |
 
@@ -184,7 +198,10 @@ up to date, or completed through an external package manager.
 |---|---|
 | `0` | Success, including `--help` and `--version` |
 | `1` | Startup failure (not a repository, forge auth, missing PR, bad `--file` path) or a failed `review` / `update` command |
-| `2` | Usage error (unknown flag, conflicting flags, invalid `--appearance` value) or a theme that could not be resolved |
+| `2` | Usage error (unknown flag, conflicting flags, invalid `--appearance` value) or a theme that could not be resolved; for `where` / `attach` also a bad answer from the TUI, or a system without Unix sockets |
+| `3` | `where` / `attach`: more than one TUI runs and none matches uniquely; stderr lists `<ID>  <cwd>  <target>` of each |
+| `4` | `where` / `attach`: no TUI runs, or no live TUI has the given ID |
+| `5` | `where`: the socket of the TUI failed (timeout 3 s) |
 
 ## Not provided
 

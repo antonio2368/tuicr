@@ -42,6 +42,8 @@ pub struct CliArgs {
     pub update_command: bool,
     /// Exact version requested by `tuicr update`, if any.
     pub update_version: Option<semver::Version>,
+    /// `tuicr where` / `tuicr attach` (see `docs/AGENT_ASK.md`).
+    pub agent_command: Option<AgentCommand>,
 }
 
 #[derive(Parser, Debug)]
@@ -169,6 +171,35 @@ enum Subcmd {
         #[arg(value_name = "VERSION")]
         version: Option<semver::Version>,
     },
+    /// Print the place under the cursor of a running tuicr (for agents).
+    Where(WhereArgs),
+    /// Pin a running tuicr for this directory.
+    Attach(AttachArgs),
+}
+
+/// `tuicr where` / `tuicr attach`: talk to a running tuicr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentCommand {
+    Where(WhereArgs),
+    Attach(AttachArgs),
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct WhereArgs {
+    /// The ID of the tuicr (the bird name in its header).
+    #[arg(long, value_name = "ID")]
+    pub id: Option<String>,
+
+    /// Print the whole JSON answer instead of the text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AttachArgs {
+    /// The ID of the tuicr (the bird name in its header).
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
 }
 
 /// Explicit `tuicr tui` entrypoint. With no nested command, opens the local
@@ -366,6 +397,11 @@ pub enum LineSideArg {
 
 impl From<Cli> for CliArgs {
     fn from(cli: Cli) -> Self {
+        let agent_command = match &cli.command {
+            Some(Subcmd::Where(args)) => Some(AgentCommand::Where(args.clone())),
+            Some(Subcmd::Attach(args)) => Some(AgentCommand::Attach(args.clone())),
+            _ => None,
+        };
         let (options, pr_target, review_command, update_version, update_command) = match cli.command
         {
             Some(Subcmd::Tui(command)) => match command.command {
@@ -395,6 +431,9 @@ impl From<Cli> for CliArgs {
                 (TuiOptions::default(), None, Some(command), None, false)
             }
             Some(Subcmd::Update { version }) => (TuiOptions::default(), None, None, version, true),
+            Some(Subcmd::Where(_) | Subcmd::Attach(_)) => {
+                (TuiOptions::default(), None, None, None, false)
+            }
             None => (cli.tui_options, None, None, None, false),
         };
         Self {
@@ -414,6 +453,7 @@ impl From<Cli> for CliArgs {
             review_command,
             update_command,
             update_version,
+            agent_command,
         }
     }
 }
@@ -496,6 +536,8 @@ impl Cli {
         match self.command {
             Some(Subcmd::Review { .. }) => Some("review"),
             Some(Subcmd::Update { .. }) => Some("update"),
+            Some(Subcmd::Where(_)) => Some("where"),
+            Some(Subcmd::Attach(_)) => Some("attach"),
             _ => None,
         }
     }
@@ -917,6 +959,43 @@ mod tests {
     fn should_reject_tui_options_with_update_command() {
         let err =
             parse_for_test(&["tuicr", "--theme", "dark", "update"]).expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn should_parse_where_and_attach() {
+        let parsed = parse_for_test(&["tuicr", "where", "--id", "dunlin", "--json"])
+            .expect("parse should succeed");
+        assert_eq!(
+            parsed.agent_command,
+            Some(AgentCommand::Where(WhereArgs {
+                id: Some("dunlin".to_string()),
+                json: true,
+            }))
+        );
+        assert_eq!(parsed.review_command, None);
+        assert!(!parsed.update_command);
+
+        let parsed = parse_for_test(&["tuicr", "attach", "smew"]).expect("parse should succeed");
+        assert_eq!(
+            parsed.agent_command,
+            Some(AgentCommand::Attach(AttachArgs {
+                id: Some("smew".to_string()),
+            }))
+        );
+        let parsed = parse_for_test(&["tuicr", "attach"]).expect("parse should succeed");
+        assert_eq!(
+            parsed.agent_command,
+            Some(AgentCommand::Attach(AttachArgs { id: None }))
+        );
+        let parsed = parse_for_test(&["tuicr"]).expect("parse should succeed");
+        assert_eq!(parsed.agent_command, None);
+    }
+
+    #[test]
+    fn should_reject_tui_options_with_where() {
+        let err =
+            parse_for_test(&["tuicr", "--theme", "dark", "where"]).expect_err("parse should fail");
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 

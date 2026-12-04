@@ -15,6 +15,14 @@ tuicr is a Rust terminal UI application and library for code reviews. Here's the
 src/
 ├── lib.rs               # Public crate surface: ReviewStore, session/comment types, core modules
 ├── main.rs              # Entry point, event loop, action dispatch
+├── agent/               # Local fork feature (docs/AGENT_ASK.md), Unix only: `tuicr where`/`attach`
+│   ├── mod.rs           # AgentState (tuicr ID, driver + seq counter) on App, Agent hooks, run_cli
+│   ├── place.rs         # place(&App) -> Option<Place>, Identity, readable_text() (also for the ask)
+│   ├── registry.rs      # Base/bridge dirs, BIRDS names (O_EXCL claim), <pid>.json registry, pins
+│   ├── server.rs        # UnixListener thread: ping/where over the published Snapshot, driver channel
+│   ├── runtime.rs       # Agent: start/poll/publish/shutdown, panic-hook cleanup
+│   ├── cli.rs           # Instance choice and the `where`/`attach` commands (exit codes 0/2/3/4/5)
+│   └── stub.rs          # No-op Agent for non-Unix targets
 ├── config/
 │   └── mod.rs           # User config loading (XDG on Unix, %APPDATA% on Windows)
 ├── app.rs               # Application state (App struct, InputMode, etc.)

@@ -70,6 +70,7 @@ fn main() -> anyhow::Result<()> {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         tuicr::terminal_state::restore_stdio_best_effort();
+        tuicr::agent::cleanup_after_panic();
         original_hook(panic_info);
     }));
 
@@ -87,6 +88,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(review_command) = cli_args.review_command.take() {
         tuicr::review_cli::run(review_command)?;
         return Ok(());
+    }
+    if let Some(agent_command) = cli_args.agent_command.take() {
+        std::process::exit(tuicr::agent::run_cli(agent_command));
     }
 
     // Check keyboard enhancement support before enabling raw mode.
@@ -417,6 +421,12 @@ fn main() -> anyhow::Result<()> {
         app.focused_panel = FocusedPanel::Diff;
     }
 
+    // Register for `tuicr where` (docs/AGENT_ASK.md); removed again on exit.
+    let mut agent = tuicr::agent::Agent::start(&mut app).unwrap_or_else(|e| {
+        startup_warnings.push(format!("Agent socket disabled: {e}"));
+        tuicr::agent::Agent::disabled()
+    });
+
     if let Some(message) = preferred_startup_warning(&startup_warnings) {
         app.set_warning(message);
     }
@@ -473,6 +483,7 @@ fn main() -> anyhow::Result<()> {
         needs_redraw |= app.poll_editor_launches();
         needs_redraw |= app.poll_persisted_session_changes();
         needs_redraw |= app.poll_diff_watch_changes();
+        needs_redraw |= agent.poll(&mut app);
         needs_redraw |= pr_pending;
 
         if needs_redraw {
@@ -495,6 +506,7 @@ fn main() -> anyhow::Result<()> {
             }
             execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
             needs_redraw = false;
+            agent.publish(&app);
         }
 
         // Handle events. Every already-queued event is consumed before the next
@@ -900,6 +912,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    agent.shutdown();
     terminal.restore()?;
 
     if let Err(e) = app.cleanup_empty_ephemeral_sessions() {

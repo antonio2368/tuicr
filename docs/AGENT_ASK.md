@@ -1,0 +1,208 @@
+# Ask the agent from tuicr (`tuicr where`, `<leader>a`)
+
+Local feature of this fork (not for upstream). The user asks a pi session a question about the diff line
+under the cursor (or a visual selection) and reads the answer inline in the diff. The agent can also read
+where the tuicr cursor is (`tuicr where`). It works like the questions from nvim in nvtour
+(`~/projects/nvtour/DESIGN.md` section 16) and uses the same pi bridge
+(`~/projects/nvtour/pi/nvtour-bridge.ts`), so a pi session has one name (a star, `vega`) in nvim and in tuicr.
+
+Unix only (`#[cfg(unix)]`); on other systems the feature is absent. All code is in `src/agent/`; the
+existing files get small hooks only, so that upstream merges stay easy.
+
+```
+ <leader>a ─► tuicr: place, prompt ──unix socket──► pi nvtour-bridge.ts ──► pi.sendUserMessage
+     ▲                                (kept open)          │ ask-capture: the assistant text after the marker
+     └──── {"event": "started" | "partial" | "answer" | "lost"} ◄─┘
+
+ agent: `tuicr where` ──unix socket──► tuicr <pid>.sock ──► the place snapshot (+ the pi pid = driver)
+```
+
+## 1. Directories
+
+- tuicr base: `$XDG_RUNTIME_DIR/tuicr`, else `~/.cache/tuicr` (mode 700).
+- Bridge directory (read only): `$XDG_RUNTIME_DIR/nvtour/pi`, else `~/.cache/nvtour/pi`. Each live pi
+  session has `<pid>.json` = `{pid, name, session_id, cwd, socket, started}` there.
+
+## 2. The tuicr ID and the registry
+
+- Only the interactive TUI registers (not `tuicr review ...`, not `tuicr update`).
+- **ID:** a bird (`dunlin`; list `BIRDS` in `src/agent/registry.rs`, distinct from the nvim animals, the deck
+  plants and the pi stars). The nvtour `WORDS` list has many birds (`heron`, `wren`, `owl`, ...), so `BIRDS`
+  has only birds that are not in it. Claim it with an exclusive create (`O_EXCL`) of `<base>/names/<bird>` that holds
+  `<pid>\n`. A bird is free when its file is missing, or when its pid is not alive (`kill(pid, 0)`, `EPERM` is
+  alive); a file without a pid is free after 5 s. Start at a random index; after all birds, `dunlin2`, ...
+  up to 20 rounds. Release it at exit (only when the file still holds our pid).
+- **Registry:** `<base>/<pid>.json`, written atomically (temp file + rename, mode 600):
+  `{pid, name, cwd, repo_root, target, slug, socket, started}`. `cwd` is the process cwd. `repo_root` is the
+  directory of the checkout (in PR mode the local checkout path of the forge backend, else
+  `vcs_info.root_path`; empty when there is none). `target` is a short text: `unstaged changes`,
+  `commits abc1234..def5678`, `PR gh:owner/repo/pr/12`, ... `slug` is `App::session_slug()`. Rewrite the file
+  when `target`/`slug` change (a PR opened from the selector).
+- **Socket:** `<base>/<pid>.sock` (remove an old one first, chmod 600). Remove the socket and the registry
+  file at exit (normal exit and panic hook / signal where tuicr already restores the terminal). tuicr has no
+  signal handler, so a tuicr killed by a signal leaves its files: at start, remove `<pid>.json`/`<pid>.sock`
+  of dead pids (and a name of a dead pid is free, see above).
+- The header shows the ID: ` tuicr dunlin `.
+
+## 3. The socket server
+
+A thread with a `UnixListener`. One request per connection: one JSON line in, one JSON line out, close.
+Requests over 1 MiB, bad JSON or an unknown `cmd`: `{"ok": false, "code": 2, "error": "..."}`.
+
+- `{"cmd": "ping"}` → `{"ok": true, "name", "pid", "cwd", "repo_root", "target", "slug"}`.
+- `{"cmd": "where", "pi": <pid>?}` → `{"ok": true, "name", "pid", "cwd", "repo_root", "target", "slug",
+  "mode", "place": <place> | null, "text": <readable text>}`.
+  - `pi` (a number, or a string of digits): when `<bridge dir>/<pid>.json` exists, that pi session becomes
+    the **driver** (sent to the main thread over a channel; see 6).
+- The server never waits for the main loop: the main loop publishes a **snapshot** (`Arc<Mutex<..>>`) of
+  `mode`, `place` and `text` after each redraw (it is cheap; build it only when something changed if that is
+  easy). The server reads the snapshot.
+
+### Place
+
+Built by one function on `&App` (also used by the ask, section 5). `null` when the cursor is not on a diff
+line (overview, file tree focus with no file, commit selector, a modal).
+
+```json
+{
+  "kind": "cursor" | "selection",
+  "file": "src/app.rs", "old_file": "src/old.rs" | null, "status": "modified",
+  "side": "new" | "old",
+  "start": 120, "end": 124,                 // line numbers on `side`
+  "lines": [{"old": 119, "new": 120, "origin": "+" | "-" | " ", "text": "raw source text"}],
+  "hunk": {"header": "@@ -110,8 +110,12 @@ fn x", "text": "<the hunk, one line per diff line with its +/-/space prefix>"},
+  "comment": {"type": "ISSUE", "author": null, "text": "..."} | null,     // local comment under the cursor
+  "thread": {"id": "...", "author": "bob", "path": "...", "line": 12, "text": "first comment + replies"} | null,
+  "source": {"kind": "unstaged" | "staged" | "staged_and_unstaged" | "working_tree" | "commits"
+                     | "working_tree_and_commits" | "pr",
+             "commits": ["sha", ...],          // the selected commits, newest first (commit range, PR subset)
+             "pr": {"slug", "url", "number", "title", "base_sha", "head_sha"} | null},
+  "checkout": "/abs/path" | null
+}
+```
+
+- Cursor: the diff line under the cursor, including an expanded context line (follow
+  `queue_editor_for_focused_item`; `get_line_at_cursor` ignores expanded context). Side: the effective
+  cursor side; a context line has both numbers.
+- On a local comment or a remote thread row: the place is the line that the comment or thread is on, and
+  `comment` / `thread` has it. On a file header: `start`/`end` null, the file only.
+- Selection (visual mode): the diff lines of the range, rows that are not diff lines skipped (like
+  `enter_suggestion_from_visual`).
+- `lines`: at most 200; `hunk.text`: at most 300 lines (then `… N more lines`).
+- `hunk`: the hunk of the line (cursor, comment, thread), the hunk of the first line of a selection, the hunk
+  on a hunk header (then `start`/`end` are null as on a file header); null on an expanded context line (it is
+  in no hunk). `checkout` is the `repo_root` of the registry.
+- `mode` names the input mode (`normal`, `visual`, `command`, `help`, `target selector`, ...); in normal mode
+  it names the focused pane when it is not the diff (`file tree`, `comment list`, `commit selector`). The
+  file tree on a file gives the file only; on a directory, no place.
+- Builder: `agent::place::place(&App) -> Option<Place>`; text: `agent::place::readable_text(&Identity,
+  Option<&Place>, mode)`.
+
+### Readable text
+
+```
+tuicr dunlin · /home/u/projects/x · PR gh:o/r/pr/12 (head 1a2b3c4, base 9f8e7d6)
+Place: src/app.rs:120-124 (new side, selection)
+```diff
++    let x = 1;
+ …
+```
+Hunk @@ -110,8 +110,12 @@ fn x:
+```diff
+…
+```
+Thread by @bob on src/app.rs:122: <first lines>
+```
+
+The fences are longer than any backtick run in the text. When `place` is null: `Place: none (<mode>)`.
+The root is `repo_root`, else `cwd`. A place that is the file only: `Place: src/app.rs (file, modified)`.
+A renamed file adds `; was <old_file>` in the parentheses. A local comment: `Comment (ISSUE) by user: <first
+lines>`. A comment or thread text of several lines starts on the next line, at most 20 lines (then `… N
+more lines`); `lines` over the limit end with `… N more lines` in the fence.
+
+## 4. CLI: `tuicr where`, `tuicr attach`
+
+- `tuicr where [--id ID] [--json]`: find the instance (below), send `where` with
+  `pi = $NVTOUR_PI` (when set and a number), print `text` (or the whole answer with `--json`).
+- `tuicr attach [ID]`: find the instance and write the pin; print `attached to tuicr dunlin (<cwd>, <target>)`.
+- Choice of the instance: `--id`/`ID` (the bird name); else the pin of the workspace
+  (`<base>/pins/<hex sha256 of the absolute cwd>` holds the pid; used only when that instance is alive); else
+  the only live instance; else the instances whose `repo_root` or `cwd` contains the cwd of the command,
+  the longest one when it is unique. A live instance: registry file, pid alive, socket exists.
+- Exit codes: 0 ok; 2 usage or a bad answer; 3 no unique match (stderr lists the live instances
+  `dunlin  <cwd>  <target>` and asks for the ID); 4 no tuicr runs (or the given ID is not live); 5 the socket
+  failed (timeout 3 s).
+- `docs/CLI.md` gets rows for both subcommands and the exit codes.
+
+## 5. Ask
+
+- **Keys:** `<leader>a` in normal mode (diff focus): the cursor place. `a` in visual mode: the selection
+  (visual mode ends). `:ask <question>` asks at once about the cursor place; `:ask` alone opens the prompt.
+  The place is taken when the key is pressed, before the prompt.
+- **Prompt:** a one-line text input in the command line, like `/` search: `ask vega: ` + the text. `Enter`
+  sends, `Esc` cancels, an empty text cancels. No place (not on a diff line): message `ask: put the cursor
+  on a diff line`.
+- **Bridge choice** (`src/agent/bridges.rs`): the live bridges are the `<bridge dir>/*.json` files whose pid
+  is alive and whose socket exists. In order:
+  1. the driver and the pinned bridge (the user picked it), the later one first (a counter);
+  2. the only bridge;
+  3. the bridge whose `cwd` contains the file of the place (`repo_root` joined with the path; else the cwd of
+     tuicr), the longest `cwd`;
+  4. else a picker modal: `vega  ~/projects/x` lines in pid order, `j`/`k`, `Enter` picks and pins, `Esc`
+     cancels. No bridge: message `ask: no pi session runs (start pi in a terminal)`.
+  The prompt is opened after the choice, so that it can show the name.
+- **Message** (the user message in pi):
+
+  ```
+  [tuicr ask a1b2c3d] <question>
+
+  (The user asked this in tuicr dunlin. The text that you write in the chat is the answer: tuicr shows it
+  under the line.)
+
+  <the readable text of section 3>
+  ```
+
+  ID: `a` + 6 random hex digits. Paths in the place are relative to the repo root; the first line of the
+  readable text gives the root.
+- **Send** (`src/agent/ask.rs`): one thread per question. Connect to the bridge socket, write
+  `{"cmd": "ask", "args": {"id", "text", "client": "tuicr", "from": "dunlin"}}\n`, then read lines and send
+  each one as an event on an `mpsc` channel. The first line is `{"ok": true, "id", "queued"}` or
+  `{"ok": false, "error"}`. Then `{"event": "started"}`, `{"event": "partial", "text"}` (the whole answer so
+  far), `{"event": "answer", "text"}` or `{"event": "lost", "reason"}`, then the bridge closes. No first line
+  within 3 s, a connection error, or an end before `answer`/`lost`: `lost` with the reason. Events after
+  `done`/`lost` are ignored.
+- `App::poll_ask_events()` in the main loop drains all channels (`while let Ok`), updates the answers,
+  rebuilds the annotations when a box changes height, and returns true (redraw) when something changed.
+  While a question is open the loop redraws each tick.
+- When an answer is done or lost: message `pi vega answered: <question, cut>` / `pi vega: lost (<reason>)`.
+
+## 6. The driver
+
+- `tuicr where` from the agent sends the pid of the pi session (`$NVTOUR_PI`, which the bridge sets in pi's
+  environment, so the agent's bash commands have it). The server sends it to the main thread; the main
+  thread stores it as the driver with the counter. tuicr windows are not started by pi, so this is the way
+  tuicr learns which session talks to it.
+- Stored as `App.agent.driver = Some(Driver { pid, seq })`; `seq` comes from `AgentState::next_seq()`, the
+  counter that the pinned bridge of section 5 also uses, so the later choice wins. Each `where` with a live
+  `pi` makes a new choice (a new `seq`), also for the same pid.
+
+## 7. Answers
+
+- `App.agent_answers: Vec<AgentAnswer>`: `{id, question, anchor: {path, line, side}, place_label, bridge:
+  {pid, name, cwd}, state: sending | queued | sent | reading | answering | done | lost, text, reason,
+  asked_at}`. In memory only; kept across `:e` and reloads; never in the review session, so never exported,
+  submitted or saved. (They are not comments: do not put them in `session.files` or `reply_comments`.)
+- **Inline box** after the anchor line (the last line of the place), after the remote threads of that line:
+  a heading `🧭 vega · 12:04 · <state>` (no state when done), the question as `> ` lines, then the answer
+  rendered as markdown (`ui::markdown::render`, when `render_markdown`; else plain), the text so far with
+  ` …` while it comes. Built through the same paths as the remote threads, so that both renderers, all anchor
+  sites and all height paths have it; the count of rows must equal the annotations
+  (`expand_gap_tests.rs:1315`-style test with answers).
+- An answer whose anchor is not rendered (the file is gone or hidden): only in `:answers`.
+- **Comment navigator:** one row per answer (`🧭` + the question), selecting it jumps to the box.
+- **Keys on a box:** `y` copies the answer; `d` (the key that deletes a comment) removes the answer (an open
+  question: close its connection).
+- `:answers` opens a full list (like `:summary`): per answer the heading, the place, the question and the
+  first lines of the answer; `j`/`k` select, `Enter` jumps to the box, `d` removes, `Esc` closes.
+  `:answers clear` removes all.
+- Help popup, `docs/KEYBINDINGS.md`, `README.md` and `AGENTS.md` list the keys, the commands and the module.
