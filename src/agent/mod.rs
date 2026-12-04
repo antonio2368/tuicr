@@ -91,7 +91,7 @@ pub struct AgentState {
     /// The ask that waits for the bridge picker or the prompt.
     pub pending_ask: Option<answers::PendingAsk>,
     /// The IDs of all answers, in answer order, when the annotations were
-    /// last built (see `App::rebuild_for_answers`).
+    /// last built (see `App::agent_answers_changed`).
     pub answer_ids: Vec<String>,
     /// The last redraw for an open question (see `App::poll_ask_events`).
     pub last_answer_redraw: Option<std::time::Instant>,
