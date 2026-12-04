@@ -312,13 +312,24 @@ impl App {
             return;
         };
         let question = question.filter(|q| !q.trim().is_empty());
-        let live = self
+        let live = match self
             .agent
             .bridges_dir()
             .map(|dir| bridges::live_bridges(&dir))
-            .unwrap_or_default();
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let file = bridges::place_file_path(place.checkout.as_deref(), &cwd, &place.file);
+        {
+            Some(Ok(live)) => live,
+            Some(Err(e)) => {
+                self.set_warning(format!("ask: {e}"));
+                return;
+            }
+            None => Vec::new(),
+        };
+        // Without a local checkout (PR mode) no path is known: the cwd
+        // rule of the choice is skipped.
+        let file = place
+            .checkout
+            .as_deref()
+            .map(|root| Path::new(root).join(&place.file));
         let mut pending = PendingAsk {
             mode: place::mode_name(self).to_string(),
             place,
@@ -328,7 +339,7 @@ impl App {
             selected: 0,
             buffer: String::new(),
         };
-        match bridges::choose(&live, self.agent.driver, self.agent.pinned, Some(&file)) {
+        match bridges::choose(&live, self.agent.driver, self.agent.pinned, file.as_deref()) {
             Choice::None => {
                 self.set_warning("ask: no pi session runs (start pi in a terminal)");
             }
@@ -433,11 +444,8 @@ impl App {
         let readable = place::readable_text(&identity, Some(&pending.place), &pending.mode);
         let text = ask::message_text(&id, &question, &name, &readable);
         let request = ask::ask_request(&id, &text, &name);
-        let (events, connection) = ask::spawn_client(
-            Path::new(&bridge.socket).to_path_buf(),
-            request,
-            FIRST_LINE_TIMEOUT,
-        );
+        let (events, connection) =
+            ask::spawn_client(bridge.socket.clone(), request, FIRST_LINE_TIMEOUT);
         let bridge_name = bridge.display_name();
         self.agent_answers.push(AgentAnswer {
             id,

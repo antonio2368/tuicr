@@ -3,10 +3,11 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -73,10 +74,6 @@ pub const BIRDS: &[&str] = &[
 /// Rounds of names: `dunlin`, then `dunlin2`, ... up to `dunlin20`.
 const NAME_ROUNDS: usize = 20;
 
-/// A name file without a pid (a claim that is being written, or a crash in
-/// the middle of it) is free after this time.
-const EMPTY_CLAIM_GRACE: Duration = Duration::from_secs(5);
-
 /// `$XDG_RUNTIME_DIR/<name>`, else `~/.cache/<name>`.
 fn runtime_dir(name: &str) -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
@@ -96,26 +93,124 @@ pub fn bridge_dir() -> Option<PathBuf> {
     runtime_dir("nvtour").map(|dir| dir.join("pi"))
 }
 
-/// Create `dir` (and its parents) and set mode 700 on it.
+/// Create `dir` (and its parents), set mode 700 on it and check it with
+/// [`check_private_dir`].
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    check_private_dir(dir)
 }
 
-/// True when a process with this pid exists. `EPERM` means it exists but
-/// belongs to another user, so it is alive too.
-pub fn pid_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
+/// `dir` is a directory (not a symlink) of this user with no group or
+/// other mode bits: only then are its files and sockets trusted.
+pub fn check_private_dir(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != euid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a private directory of this user (owner {}, mode {:o})",
+                dir.display(),
+                meta.uid(),
+                meta.mode() & 0o7777
+            ),
+        ));
     }
-    // SAFETY: signal 0 only checks that the process exists.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
+    Ok(())
+}
+
+/// What a connect to a socket says about its program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketState {
+    /// The connect succeeded (or the listener is busy): the program runs.
+    Live,
+    /// `ECONNREFUSED` or `ENOENT`: no program listens there; its files are
+    /// stale.
+    Dead,
+    /// Another error: do not trust it, and do not remove anything.
+    Unknown,
+}
+
+/// Connect to `socket` without blocking: the socket, not the pid, tells
+/// whether a program runs (a pid can be reused, and a pid of another PID
+/// namespace means nothing here).
+pub fn probe_socket(socket: &Path) -> SocketState {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = socket.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un is valid; the path is copied below.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.len() >= addr.sun_path.len() {
+        return SocketState::Unknown;
     }
-    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(path) {
+        *dst = *src as libc::c_char;
+    }
+    // SAFETY: plain syscalls on a socket that `OwnedFd` closes.
+    let error = unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return SocketState::Unknown;
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let rc = libc::connect(
+            fd.as_raw_fd(),
+            std::ptr::addr_of!(addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        );
+        if rc == 0 {
+            return SocketState::Live;
+        }
+        // Before `fd` is closed.
+        io::Error::last_os_error()
+    }
+    .raw_os_error();
+    match error {
+        // A full backlog: the program is there but busy.
+        Some(libc::EAGAIN | libc::EINPROGRESS) => SocketState::Live,
+        Some(libc::ECONNREFUSED | libc::ENOENT) => SocketState::Dead,
+        _ => SocketState::Unknown,
+    }
+}
+
+/// The live programs of `dir` (the tuicr base or the bridge directory):
+/// each `<pid>.json` that parses as `T` with that pid (`pid_of`) and whose
+/// socket `<dir>/<pid>.sock` takes a connect. Sorted by pid. The directory
+/// must pass [`check_private_dir`]; a missing one has no programs.
+pub fn live_entries<T: DeserializeOwned>(
+    dir: &Path,
+    pid_of: impl Fn(&T) -> u32,
+) -> io::Result<Vec<(u32, T)>> {
+    match check_private_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    }
+    let mut live: Vec<(u32, T)> = fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let pid = json_pid(&path)?;
+            let value: T = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+            (pid_of(&value) == pid && probe_socket(&socket_path(dir, pid)) == SocketState::Live)
+                .then_some((pid, value))
+        })
+        .collect();
+    live.sort_by_key(|(pid, _)| *pid);
+    Ok(live)
+}
+
+/// The pid of a `<pid>.json` file name.
+fn json_pid(path: &Path) -> Option<u32> {
+    if path.extension()? != "json" {
+        return None;
+    }
+    path.file_stem()?.to_str()?.parse().ok()
 }
 
 pub fn names_dir(base: &Path) -> PathBuf {
@@ -145,81 +240,65 @@ fn name_candidate(bird: &str, round: usize) -> String {
     }
 }
 
-/// The owner of a name file, as the claim logic sees it.
-enum Claim {
-    Ours,
-    Taken,
-    Stale(String),
+/// An exclusive `flock` on `<names>/.lock`, held while a claim is checked
+/// and changed, so that two tuicr never take the same name.
+struct NamesLock {
+    _file: fs::File,
 }
 
-fn inspect_claim(path: &Path, pid: u32) -> io::Result<Claim> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        // Released between our create and our read: try again.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Claim::Stale(String::new())),
-        Err(e) => return Err(e),
-    };
-    match content.trim().parse::<u32>() {
-        Ok(owner) if owner == pid => Ok(Claim::Ours),
-        Ok(owner) if pid_alive(owner) => Ok(Claim::Taken),
-        Ok(_) => Ok(Claim::Stale(content)),
-        Err(_) => {
-            let age = fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                .unwrap_or_default();
-            if age >= EMPTY_CLAIM_GRACE {
-                Ok(Claim::Stale(content))
-            } else {
-                Ok(Claim::Taken)
-            }
+fn lock_names(names_dir: &Path) -> io::Result<NamesLock> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(names_dir.join(".lock"))?;
+    loop {
+        // SAFETY: flock on an open file; the lock ends when it is closed.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(NamesLock { _file: file });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
 
-/// Try to take `<names_dir>/<name>` for `pid`. `Ok(true)` when the name is
-/// ours now (a new claim, or a claim that already holds our pid).
-fn try_claim(names_dir: &Path, name: &str, pid: u32) -> io::Result<bool> {
+/// Take `<names_dir>/<name>` for `pid` (the names lock is held): free when
+/// the file is missing, holds no pid, or its pid's socket in `base` is dead.
+/// `Ok(true)` when the name is ours now.
+fn try_claim(base: &Path, names_dir: &Path, name: &str, pid: u32) -> io::Result<bool> {
     let path = names_dir.join(name);
-    // Two attempts: the second one after a stale claim is removed.
-    for _ in 0..2 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                file.write_all(format!("{pid}\n").as_bytes())?;
-                return Ok(true);
+    match fs::read_to_string(&path) {
+        Ok(content) => match content.trim().parse::<u32>() {
+            Ok(owner) if owner == pid => return Ok(true),
+            Ok(owner) if probe_socket(&socket_path(base, owner)) != SocketState::Dead => {
+                return Ok(false);
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        match inspect_claim(&path, pid)? {
-            Claim::Ours => return Ok(true),
-            Claim::Taken => return Ok(false),
-            Claim::Stale(seen) => {
-                // Remove only the claim that we judged; another process may
-                // have taken the name in the meantime.
-                if fs::read_to_string(&path).is_ok_and(|now| now == seen) {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
+            // A dead owner, or a file without a pid: stale.
+            _ => {}
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    Ok(false)
+    // Through a temp file, so the name file never exists without the pid.
+    write_atomic(&path, format!("{pid}\n").as_bytes())?;
+    Ok(true)
 }
 
-/// Claim a free bird name for `pid`, starting at `start` in [`BIRDS`].
-pub fn claim_name(names_dir: &Path, pid: u32, start: usize) -> io::Result<String> {
-    ensure_private_dir(names_dir)?;
+/// Claim a free bird name for `pid` in `<base>/names`, starting at `start`
+/// in [`BIRDS`]. Call it after the socket of `pid` listens: the socket tells
+/// the other instances that the name is in use.
+pub fn claim_name(base: &Path, pid: u32, start: usize) -> io::Result<String> {
+    let names = names_dir(base);
+    ensure_private_dir(&names)?;
+    let _lock = lock_names(&names)?;
     for round in 0..NAME_ROUNDS {
         for offset in 0..BIRDS.len() {
             let bird = BIRDS[(start + offset) % BIRDS.len()];
             let name = name_candidate(bird, round);
-            if try_claim(names_dir, &name, pid)? {
+            if try_claim(base, &names, &name, pid)? {
                 return Ok(name);
             }
         }
@@ -232,9 +311,13 @@ pub fn random_start() -> usize {
     (uuid::Uuid::new_v4().as_u128() % BIRDS.len() as u128) as usize
 }
 
-/// Remove the name file when it still holds our pid.
-pub fn release_name(names_dir: &Path, name: &str, pid: u32) {
-    let path = names_dir.join(name);
+/// Remove the name file of `<base>/names` when it still holds our pid.
+pub fn release_name(base: &Path, name: &str, pid: u32) {
+    let names = names_dir(base);
+    let Ok(_lock) = lock_names(&names) else {
+        return;
+    };
+    let path = names.join(name);
     if fs::read_to_string(&path).is_ok_and(|content| content.trim() == pid.to_string()) {
         let _ = fs::remove_file(path);
     }
@@ -252,7 +335,6 @@ pub struct RegistryEntry {
     pub target: String,
     #[serde(default)]
     pub slug: String,
-    pub socket: String,
     #[serde(default)]
     pub started: String,
 }
@@ -298,7 +380,8 @@ pub fn remove_instance_files(base: &Path, pid: u32) {
     let _ = fs::remove_file(registry_path(base, pid));
 }
 
-/// Remove `<pid>.json` / `<pid>.sock` of pids that are not alive.
+/// Remove `<pid>.json` / `<pid>.sock` whose socket refuses a connect or is
+/// gone ([`SocketState::Dead`]); any other answer keeps the files.
 pub fn remove_stale_instances(base: &Path) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
@@ -318,27 +401,18 @@ pub fn remove_stale_instances(base: &Path) {
         else {
             continue;
         };
-        if !pid_alive(pid) {
+        if probe_socket(&socket_path(base, pid)) == SocketState::Dead {
             let _ = fs::remove_file(&path);
         }
     }
 }
 
-/// The live instances: a registry file, its pid alive and its socket present.
-/// Sorted by pid.
-pub fn live_instances(base: &Path) -> Vec<RegistryEntry> {
-    let Ok(entries) = fs::read_dir(base) else {
-        return Vec::new();
-    };
-    let mut live: Vec<RegistryEntry> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-        .filter_map(|path| read_registry(&path))
-        .filter(|entry| pid_alive(entry.pid) && Path::new(&entry.socket).exists())
-        .collect();
-    live.sort_by_key(|entry| entry.pid);
-    live
+/// The live instances ([`live_entries`] of the base). Sorted by pid.
+pub fn live_instances(base: &Path) -> io::Result<Vec<RegistryEntry>> {
+    Ok(live_entries(base, |entry: &RegistryEntry| entry.pid)?
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect())
 }
 
 /// The pid of the pin of `cwd`, when there is one.
@@ -361,6 +435,7 @@ pub fn write_pin(base: &Path, cwd: &Path, pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     /// A pid that is surely dead: a child that has exited and was reaped.
     fn dead_pid() -> u32 {
@@ -368,6 +443,24 @@ mod tests {
         let pid = child.id();
         child.wait().expect("wait");
         pid
+    }
+
+    /// A private base directory in a temp dir.
+    fn base() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("tuicr");
+        ensure_private_dir(&base).unwrap();
+        (dir, base)
+    }
+
+    /// A socket of `pid` in `base` that takes connects while it lives.
+    fn listen(base: &Path, pid: u32) -> UnixListener {
+        UnixListener::bind(socket_path(base, pid)).unwrap()
+    }
+
+    /// A socket file of `pid` in `base` that refuses connects.
+    fn dead_socket(base: &Path, pid: u32) {
+        drop(listen(base, pid));
     }
 
     #[test]
@@ -390,89 +483,97 @@ mod tests {
 
     #[test]
     fn claim_creates_the_name_file_with_our_pid() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = dir.path().join("names");
-        let name = claim_name(&names, 4242, 0).unwrap();
+        let (_dir, base) = base();
+        let name = claim_name(&base, 4242, 0).unwrap();
         assert_eq!(name, BIRDS[0]);
-        assert_eq!(fs::read_to_string(names.join(&name)).unwrap(), "4242\n");
+        let file = names_dir(&base).join(&name);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "4242\n");
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
-    fn a_live_pid_keeps_its_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = dir.path().join("names");
+    fn a_name_whose_socket_listens_is_kept_and_a_dead_one_is_taken() {
+        let (_dir, base) = base();
+        let names = names_dir(&base);
         ensure_private_dir(&names).unwrap();
-        // pid 1 is always alive (EPERM counts as alive).
-        fs::write(names.join(BIRDS[0]), "1\n").unwrap();
-        let name = claim_name(&names, 4242, 0).unwrap();
-        assert_eq!(name, BIRDS[1]);
-        assert_eq!(fs::read_to_string(names.join(BIRDS[0])).unwrap(), "1\n");
-    }
-
-    #[test]
-    fn a_dead_pid_loses_its_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = dir.path().join("names");
-        ensure_private_dir(&names).unwrap();
-        fs::write(names.join(BIRDS[0]), format!("{}\n", dead_pid())).unwrap();
-        let name = claim_name(&names, 4242, 0).unwrap();
-        assert_eq!(name, BIRDS[0]);
-        assert_eq!(fs::read_to_string(names.join(&name)).unwrap(), "4242\n");
+        // A live owner: its socket takes connects (also when its pid is
+        // not alive here, as in another PID namespace).
+        let other = dead_pid();
+        let _listener = listen(&base, other);
+        fs::write(names.join(BIRDS[0]), format!("{other}\n")).unwrap();
+        assert_eq!(claim_name(&base, 4242, 0).unwrap(), BIRDS[1]);
+        assert_eq!(
+            fs::read_to_string(names.join(BIRDS[0])).unwrap(),
+            format!("{other}\n")
+        );
+        // A dead owner: the pid lives (ours, reused) but its socket refuses.
+        let me = std::process::id();
+        dead_socket(&base, me);
+        fs::write(names.join(BIRDS[2]), format!("{me}\n")).unwrap();
+        assert_eq!(claim_name(&base, 4243, 2).unwrap(), BIRDS[2]);
+        // A file without a pid is stale at once (a claim is never empty).
+        fs::write(names.join(BIRDS[3]), "").unwrap();
+        assert_eq!(claim_name(&base, 4244, 3).unwrap(), BIRDS[3]);
+        assert_eq!(fs::read_to_string(names.join(BIRDS[3])).unwrap(), "4244\n");
     }
 
     #[test]
     fn our_own_pid_keeps_the_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = dir.path().join("names");
+        let (_dir, base) = base();
         let pid = std::process::id();
-        let first = claim_name(&names, pid, 3).unwrap();
-        let again = claim_name(&names, pid, 3).unwrap();
+        let first = claim_name(&base, pid, 3).unwrap();
+        let again = claim_name(&base, pid, 3).unwrap();
         assert_eq!(first, again);
     }
 
     #[test]
-    fn a_fresh_empty_claim_is_taken_and_an_old_one_is_free() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = dir.path().join("names");
-        ensure_private_dir(&names).unwrap();
-        fs::write(names.join(BIRDS[0]), "").unwrap();
-        assert_eq!(claim_name(&names, 4242, 0).unwrap(), BIRDS[1]);
-
-        let old = SystemTime::now() - Duration::from_secs(10);
-        let file = fs::File::options()
-            .write(true)
-            .open(names.join(BIRDS[0]))
-            .unwrap();
-        file.set_modified(old).unwrap();
-        assert_eq!(claim_name(&names, 4243, 0).unwrap(), BIRDS[0]);
+    fn instances_that_start_together_get_distinct_names() {
+        let (_dir, base) = base();
+        let pids: Vec<u32> = (0..8).map(|i| 50_000 + i).collect();
+        // Each instance listens before it claims (as `Agent::start_in`).
+        let _listeners: Vec<UnixListener> = pids.iter().map(|pid| listen(&base, *pid)).collect();
+        let threads: Vec<_> = pids
+            .iter()
+            .map(|&pid| {
+                let base = base.clone();
+                std::thread::spawn(move || claim_name(&base, pid, 0).unwrap())
+            })
+            .collect();
+        let mut names: Vec<String> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), pids.len(), "{names:?}");
     }
 
     #[test]
     fn after_all_birds_the_second_round_has_a_number() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = dir.path().join("names");
+        let (_dir, base) = base();
+        let names = names_dir(&base);
         ensure_private_dir(&names).unwrap();
+        let owner = 4000;
+        let _listener = listen(&base, owner);
         for bird in BIRDS {
-            fs::write(names.join(bird), "1\n").unwrap();
+            fs::write(names.join(bird), format!("{owner}\n")).unwrap();
         }
-        let name = claim_name(&names, 4242, 5).unwrap();
+        let name = claim_name(&base, 4242, 5).unwrap();
         assert_eq!(name, format!("{}2", BIRDS[5]));
     }
 
     #[test]
     fn release_removes_only_our_claim() {
-        let dir = tempfile::tempdir().unwrap();
-        let names = dir.path().join("names");
+        let (_dir, base) = base();
+        let names = names_dir(&base);
         ensure_private_dir(&names).unwrap();
         fs::write(names.join("dunlin"), "1\n").unwrap();
-        release_name(&names, "dunlin", 4242);
+        release_name(&base, "dunlin", 4242);
         assert!(names.join("dunlin").exists());
         fs::write(names.join("dunlin"), "4242\n").unwrap();
-        release_name(&names, "dunlin", 4242);
+        release_name(&base, "dunlin", 4242);
         assert!(!names.join("dunlin").exists());
     }
 
-    fn entry(base: &Path, pid: u32, name: &str) -> RegistryEntry {
+    fn entry(pid: u32, name: &str) -> RegistryEntry {
         RegistryEntry {
             pid,
             name: name.to_string(),
@@ -480,60 +581,91 @@ mod tests {
             repo_root: "/w".to_string(),
             target: "unstaged changes".to_string(),
             slug: "o/r@main/unstaged".to_string(),
-            socket: socket_path(base, pid).to_string_lossy().into_owned(),
             started: "2026-01-01T00:00:00.000Z".to_string(),
         }
     }
 
     #[test]
     fn registry_is_written_with_mode_600_and_read_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let e = entry(dir.path(), 4242, "dunlin");
-        write_registry(dir.path(), &e).unwrap();
-        let path = registry_path(dir.path(), 4242);
+        let (_dir, base) = base();
+        let e = entry(4242, "dunlin");
+        write_registry(&base, &e).unwrap();
+        let path = registry_path(&base, 4242);
         assert_eq!(read_registry(&path), Some(e));
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         // No temp file is left behind.
-        let names: Vec<_> = fs::read_dir(dir.path())
+        let names: Vec<_> = fs::read_dir(&base)
             .unwrap()
             .flatten()
             .map(|e| e.file_name())
             .collect();
         assert_eq!(names.len(), 1, "{names:?}");
-        remove_instance_files(dir.path(), 4242);
+        remove_instance_files(&base, 4242);
         assert!(!path.exists());
     }
 
     #[test]
-    fn stale_instances_are_removed_and_live_ones_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        let dead = dead_pid();
-        let live = std::process::id();
-        for pid in [dead, live] {
-            write_registry(base, &entry(base, pid, "x")).unwrap();
-            fs::write(socket_path(base, pid), "").unwrap();
-        }
-        remove_stale_instances(base);
-        assert!(!registry_path(base, dead).exists());
-        assert!(!socket_path(base, dead).exists());
-        assert!(registry_path(base, live).exists());
-        assert!(socket_path(base, live).exists());
+    fn the_socket_and_not_the_pid_decides_what_is_stale() {
+        let (_dir, base) = base();
+        // A reused pid (ours): alive, but its socket refuses.
+        let reused = std::process::id();
+        write_registry(&base, &entry(reused, "ghost")).unwrap();
+        dead_socket(&base, reused);
+        // A pid that is not alive here (another PID namespace), but its
+        // socket listens.
+        let elsewhere = dead_pid();
+        write_registry(&base, &entry(elsewhere, "smew")).unwrap();
+        let _listener = listen(&base, elsewhere);
+        // A registry file without a socket.
+        write_registry(&base, &entry(4242, "coot")).unwrap();
+
+        let live = live_instances(&base).unwrap();
+        assert_eq!(
+            live.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["smew"]
+        );
+        remove_stale_instances(&base);
+        assert!(!registry_path(&base, reused).exists());
+        assert!(!socket_path(&base, reused).exists());
+        assert!(!registry_path(&base, 4242).exists());
+        assert!(registry_path(&base, elsewhere).exists());
+        assert!(socket_path(&base, elsewhere).exists());
     }
 
     #[test]
-    fn live_instances_need_a_live_pid_and_a_socket() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
+    fn live_entries_need_a_private_directory_and_the_pid_of_the_file_name() {
+        let (_dir, base) = base();
         let me = std::process::id();
-        write_registry(base, &entry(base, me, "dunlin")).unwrap();
-        assert!(live_instances(base).is_empty(), "no socket yet");
-        fs::write(socket_path(base, me), "").unwrap();
-        write_registry(base, &entry(base, dead_pid(), "smew")).unwrap();
-        let live = live_instances(base);
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].name, "dunlin");
+        let _listener = listen(&base, me);
+        // The file name and the pid in it disagree: ignored.
+        fs::write(
+            base.join("7.json"),
+            serde_json::to_string(&entry(me, "x")).unwrap(),
+        )
+        .unwrap();
+        write_registry(&base, &entry(me, "dunlin")).unwrap();
+        assert_eq!(live_instances(&base).unwrap().len(), 1);
+
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = live_instances(&base).unwrap_err();
+        assert!(
+            error.to_string().contains("not a private directory"),
+            "{error}"
+        );
+        assert!(live_instances(&base.join("absent")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_listening_socket_is_live_and_a_refusing_or_missing_one_is_dead() {
+        let (_dir, base) = base();
+        let listener = listen(&base, 1);
+        assert_eq!(probe_socket(&socket_path(&base, 1)), SocketState::Live);
+        drop(listener);
+        assert_eq!(probe_socket(&socket_path(&base, 1)), SocketState::Dead);
+        assert_eq!(probe_socket(&socket_path(&base, 2)), SocketState::Dead);
+        let long = base.join("x".repeat(200));
+        assert_eq!(probe_socket(&long), SocketState::Unknown);
     }
 
     #[test]

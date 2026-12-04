@@ -29,11 +29,9 @@ struct Bridges {
 impl Bridges {
     fn new() -> Self {
         let (tx, requests) = mpsc::channel();
-        Self {
-            dir: tempfile::tempdir().unwrap(),
-            requests,
-            tx,
-        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::agent::registry::ensure_private_dir(dir.path()).unwrap();
+        Self { dir, requests, tx }
     }
 
     fn path(&self) -> PathBuf {
@@ -49,14 +47,20 @@ impl Bridges {
     ) {
         let socket = self.dir.path().join(format!("{pid}.sock"));
         let listener = UnixListener::bind(&socket).unwrap();
-        write_bridge(self.dir.path(), pid, name, cwd, &socket);
+        write_bridge(self.dir.path(), pid, name, cwd);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
+            // A connect without a request is the liveness probe of tuicr.
+            let (mut stream, line) = loop {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                if !line.is_empty() {
+                    break (stream, line);
+                }
             };
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
             let _ = tx.send((pid, serde_json::from_str(line.trim()).unwrap()));
             script(&mut stream);
         });
@@ -545,6 +549,23 @@ fn the_picker_pins_the_choice() {
     handle_ask_bridge_picker_action(&mut app, Action::ExitMode);
     assert_eq!(app.input_mode, InputMode::Normal);
     assert!(app.agent.pinned.is_none());
+}
+
+#[test]
+fn a_pr_without_a_checkout_does_not_match_a_bridge_by_the_tuicr_cwd() {
+    let bridges = Bridges::new();
+    let cwd = std::env::current_dir().unwrap();
+    // The cwd of tuicr contains `<cwd>/src/lib.rs`, but the file of a PR
+    // without a checkout is not there.
+    bridges.add(1, "vega", &cwd.to_string_lossy(), |_| {});
+    bridges.add(2, "rigel", "/elsewhere", |_| {});
+    let mut app = app_with_bridges(&bridges);
+    app.vcs_info.root_path = PathBuf::from("forge:github.com/o/r");
+    app.diff_source = crate::agent::place::tests::pr_source("1a2b3c4d5e6f");
+    app.diff_state.cursor_line = diff_row(&app, 2);
+
+    app.ask_at_cursor();
+    assert_eq!(app.input_mode, InputMode::AskBridgePicker);
 }
 
 #[test]

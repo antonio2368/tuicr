@@ -21,19 +21,29 @@ existing files get small hooks only, so that upstream merges stay easy.
 
 - tuicr base: `$XDG_RUNTIME_DIR/tuicr`, else `~/.cache/tuicr` (mode 700).
 - Bridge directory (read only): `$XDG_RUNTIME_DIR/nvtour/pi`, else `~/.cache/nvtour/pi`. Each live pi
-  session has `<pid>.json` = `{pid, name, session_id, cwd, socket, started}` there.
+  session has `<pid>.json` = `{pid, name, session_id, cwd, socket, started}` and `<pid>.sock` there.
+- **Trust and liveness** (`registry::live_entries`, one helper for the instances and the bridges): a
+  directory is used only when it is a directory of this user with no group or other mode bits
+  (`check_private_dir`; else the CLI exits 2 and the ask warns). The socket of `<pid>.json` is always
+  `<dir>/<pid>.sock`; the `socket` field of the file is not read. A program is live when a non-blocking
+  connect to its socket succeeds (`probe_socket`; a full backlog counts as live), not when its pid is
+  alive: a pid can be reused after a kill, and a pid of another PID namespace means nothing here. The
+  file name must hold the pid of the file.
 
 ## 2. The tuicr ID and the registry
 
 - Only the interactive TUI registers (not `tuicr review ...`, not `tuicr update`).
 - **ID:** a bird (`dunlin`; list `BIRDS` in `src/agent/registry.rs`, distinct from the nvim animals, the deck
   plants and the pi stars). The nvtour `WORDS` list has many birds (`heron`, `wren`, `owl`, ...), so `BIRDS`
-  has only birds that are not in it. Claim it with an exclusive create (`O_EXCL`) of `<base>/names/<bird>` that holds
-  `<pid>\n`. A bird is free when its file is missing, or when its pid is not alive (`kill(pid, 0)`, `EPERM` is
-  alive); a file without a pid is free after 5 s. Start at a random index; after all birds, `dunlin2`, ...
-  up to 20 rounds. Release it at exit (only when the file still holds our pid).
+  has only birds that are not in it. `<base>/names/<bird>` holds `<pid>\n`. The claim holds an exclusive
+  `flock` on `<base>/names/.lock` while it checks and writes the name files (written atomically, so a name
+  file always has its pid), so two tuicr that start together never get one name. A bird is free when its
+  file is missing, holds no pid, or the socket of its pid is dead (`ECONNREFUSED` / `ENOENT`). The socket
+  listens before the claim, so a starting instance's name is never free. Start at a random index; after all
+  birds, `dunlin2`, ... up to 20 rounds. Release it at exit, under the lock (only when the file still holds
+  our pid).
 - **Registry:** `<base>/<pid>.json`, written atomically (temp file + rename, mode 600):
-  `{pid, name, cwd, repo_root, target, slug, socket, started}`. `cwd` is the process cwd. `repo_root` is the
+  `{pid, name, cwd, repo_root, target, slug, started}`. `cwd` is the process cwd. `repo_root` is the
   directory of the checkout (in PR mode the local checkout path of the forge backend, else
   `vcs_info.root_path`; empty when there is none). `target` is a short text: `unstaged changes`,
   `commits abc1234..def5678`, `PR gh:owner/repo/pr/12`, ... `slug` is `App::session_slug()`. Rewrite the file
@@ -41,7 +51,7 @@ existing files get small hooks only, so that upstream merges stay easy.
 - **Socket:** `<base>/<pid>.sock` (remove an old one first, chmod 600). Remove the socket and the registry
   file at exit (normal exit and panic hook / signal where tuicr already restores the terminal). tuicr has no
   signal handler, so a tuicr killed by a signal leaves its files: at start, remove `<pid>.json`/`<pid>.sock`
-  of dead pids (and a name of a dead pid is free, see above).
+  whose socket refuses a connect or is gone (any other error keeps them), and a name of such a pid is free.
 - The header shows the ID: ` tuicr dunlin `. `<leader>i` copies `Use tuicr dunlin.` (like `<leader>wi` in
   nvtour), so the user can tell the agent which tuicr to use; exit 3 of the CLI names this key.
 
@@ -116,7 +126,8 @@ Thread by @bob on src/app.rs:122: <first lines>
 ```
 
 The fences are longer than any backtick run in the text. When `place` is null: `Place: none (<mode>)`.
-The root is `repo_root`, else `cwd`. A place that is the file only: `Place: src/app.rs (file, modified)`.
+The root is `repo_root`; without one (a PR with no local checkout) the first line says `no local checkout`
+(never tuicr's cwd or the synthetic `forge:` root). A place that is the file only: `Place: src/app.rs (file, modified)`.
 A renamed file adds `; was <old_file>` in the parentheses. A local comment: `Comment (ISSUE) by user: <first
 lines>`. A comment or thread text of several lines starts on the next line, at most 20 lines (then `… N
 more lines`); `lines` over the limit end with `… N more lines` in the fence.
@@ -129,10 +140,11 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
 - Choice of the instance: `--id`/`ID` (the bird name); else the pin of the workspace
   (`<base>/pins/<hex sha256 of the absolute cwd>` holds the pid; used only when that instance is alive); else
   the only live instance; else the instances whose `repo_root` or `cwd` contains the cwd of the command,
-  the longest one when it is unique. A live instance: registry file, pid alive, socket exists.
-- Exit codes: 0 ok; 2 usage or a bad answer; 3 no unique match (stderr lists the live instances
-  `dunlin  <cwd>  <target>` and asks for the ID); 4 no tuicr runs (or the given ID is not live); 5 the socket
-  failed (timeout 3 s).
+  the longest one when it is unique. A live instance: see "Trust and liveness" in section 1.
+- Exit codes: 0 ok; 2 usage, a bad answer (an error or a line that is not JSON) or a base directory that is
+  not private; 3 no unique match (stderr lists the live instances `dunlin  <cwd>  <target>` and asks for the
+  ID); 4 no tuicr runs (or the given ID is not live); 5 the socket failed after the connect (no answer
+  within 3 s, or closed without one).
 - `docs/CLI.md` gets rows for both subcommands and the exit codes.
 
 ## 5. Ask
@@ -145,12 +157,12 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
 - **Prompt:** a one-line text input in the command line, like `/` search: `ask vega: ` + the text. `Enter`
   sends, `Esc` cancels, an empty text cancels. No place (not on a diff line): message `ask: put the cursor
   on a diff line`.
-- **Bridge choice** (`src/agent/bridges.rs`): the live bridges are the `<bridge dir>/*.json` files whose pid
-  is alive and whose socket exists. In order:
+- **Bridge choice** (`src/agent/bridges.rs`): the live bridges of the bridge directory (section 1). In
+  order:
   1. the driver and the pinned bridge (the user picked it), the later one first (a counter);
   2. the only bridge;
-  3. the bridge whose `cwd` contains the file of the place (`repo_root` joined with the path; else the cwd of
-     tuicr), the longest `cwd`;
+  3. the bridge whose `cwd` contains the file of the place (the checkout joined with the path), the longest
+     `cwd`; skipped without a local checkout (a PR), as the file then has no path;
   4. else a picker modal: `vega  ~/projects/x` lines in pid order, `j`/`k`, `Enter` picks and pins, `Esc`
      cancels. No bridge: message `ask: no pi session runs (start pi in a terminal)`.
   The prompt is opened after the choice, so that it can show the name.

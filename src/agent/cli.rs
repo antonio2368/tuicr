@@ -26,6 +26,8 @@ pub enum ChoiceError {
     NotLive(String),
     /// More than one instance matches; the candidates are the live ones.
     Ambiguous(Vec<RegistryEntry>),
+    /// The base directory cannot be read or is not private.
+    Directory(String),
 }
 
 impl ChoiceError {
@@ -33,6 +35,7 @@ impl ChoiceError {
         match self {
             ChoiceError::NoneRunning | ChoiceError::NotLive(_) => EXIT_NOT_RUNNING,
             ChoiceError::Ambiguous(_) => EXIT_AMBIGUOUS,
+            ChoiceError::Directory(_) => EXIT_USAGE,
         }
     }
 
@@ -40,6 +43,7 @@ impl ChoiceError {
         match self {
             ChoiceError::NoneRunning => "tuicr: no tuicr runs".to_string(),
             ChoiceError::NotLive(id) => format!("tuicr: no live tuicr has the ID {id}"),
+            ChoiceError::Directory(error) => format!("tuicr: {error}"),
             ChoiceError::Ambiguous(live) => {
                 let mut out =
                     "tuicr: more than one tuicr runs; give the ID (`tuicr attach ID` or `--id ID`):"
@@ -117,7 +121,7 @@ pub fn find_instance(
     id: Option<&str>,
     cwd: &Path,
 ) -> Result<RegistryEntry, ChoiceError> {
-    let live = registry::live_instances(base);
+    let live = registry::live_instances(base).map_err(|e| ChoiceError::Directory(e.to_string()))?;
     choose_instance(&live, id, registry::read_pin(base, cwd), cwd)
 }
 
@@ -168,8 +172,17 @@ pub fn run_where(
     if let Some(pid) = pi {
         request["pi"] = json!(pid);
     }
-    let answer = match server::request(Path::new(&entry.socket), &request, SOCKET_TIMEOUT) {
+    let socket = registry::socket_path(base, entry.pid);
+    let answer = match server::request(&socket, &request, SOCKET_TIMEOUT) {
         Ok(answer) => answer,
+        // An answer that is not JSON is a bad answer (2), not a socket
+        // failure.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Outcome::fail(
+                EXIT_USAGE,
+                format!("tuicr {}: a bad answer: {e}", entry.name),
+            );
+        }
         Err(e) => {
             return Outcome::fail(
                 EXIT_SOCKET,
@@ -269,7 +282,6 @@ mod tests {
             repo_root: repo_root.to_string(),
             target: "unstaged changes".to_string(),
             slug: String::new(),
-            socket: format!("/nowhere/{pid}.sock"),
             started: String::new(),
         }
     }
@@ -340,6 +352,13 @@ mod tests {
         assert_eq!(err.exit_code(), 3);
     }
 
+    /// A temp dir with mode 700 (a base directory must be private).
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        registry::ensure_private_dir(dir.path()).unwrap();
+        dir
+    }
+
     fn running_instance(base: &Path) -> (server::ServerHandle, mpsc::Receiver<u32>) {
         let pid = std::process::id();
         let socket = registry::socket_path(base, pid);
@@ -347,7 +366,7 @@ mod tests {
             name: "dunlin".to_string(),
             pid,
             cwd: "/w".to_string(),
-            repo_root: String::new(),
+            repo_root: "/w".to_string(),
             target: "working tree".to_string(),
             slug: String::new(),
             target_detail: String::new(),
@@ -366,19 +385,24 @@ mod tests {
         let handle = server::spawn(&socket, ctx).unwrap();
         let mut e = entry(pid, "dunlin", "/w", "");
         e.target = "working tree".to_string();
-        e.socket = socket.to_string_lossy().into_owned();
         registry::write_registry(base, &e).unwrap();
         (handle, rx)
     }
 
     #[test]
     fn where_prints_the_text_and_attach_writes_the_pin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let base = dir.path();
+        // A `socket` field of an old registry file is not used: the socket
+        // is `<base>/<pid>.sock`.
+        let pid = std::process::id();
+        let old = serde_json::json!({"pid": pid, "name": "dunlin", "cwd": "/w",
+            "target": "working tree", "socket": "/tmp/elsewhere.sock"});
         let none = run_where(base, None, false, None, Path::new("/w"));
         assert_eq!(none.code, 4);
 
         let (_server, _rx) = running_instance(base);
+        std::fs::write(registry::registry_path(base, pid), old.to_string()).unwrap();
         let out = run_where(base, None, false, Some(1), Path::new("/w"));
         assert_eq!(out.code, 0, "{out:?}");
         assert_eq!(
@@ -405,17 +429,55 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_socket_exits_5() {
-        let dir = tempfile::tempdir().unwrap();
+    fn a_ghost_with_a_reused_pid_is_not_running() {
+        let dir = private_dir();
         let base = dir.path();
+        // A killed tuicr left its files, and its pid now belongs to a live
+        // process (ours): the socket refuses, so no tuicr runs.
         let pid = std::process::id();
-        let socket = registry::socket_path(base, pid);
-        // A socket file that nobody listens on.
-        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-        let mut e = entry(pid, "dunlin", "/w", "");
-        e.socket = socket.to_string_lossy().into_owned();
-        registry::write_registry(base, &e).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(registry::socket_path(base, pid)).unwrap());
+        registry::write_registry(base, &entry(pid, "dunlin", "/w", "")).unwrap();
         let out = run_where(base, None, false, None, Path::new("/w"));
+        assert_eq!(out.code, 4, "{out:?}");
+        assert_eq!(
+            run_where(base, Some("dunlin"), false, None, Path::new("/w")).code,
+            4
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_not_json_exits_2_and_no_answer_exits_5() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = private_dir();
+        let base = dir.path().to_path_buf();
+        let pid = std::process::id();
+        let listener =
+            std::os::unix::net::UnixListener::bind(registry::socket_path(&base, pid)).unwrap();
+        registry::write_registry(&base, &entry(pid, "dunlin", "/w", "")).unwrap();
+        let server = std::thread::spawn(move || {
+            for answer in ["not json\n", ""] {
+                // The probe of the CLI, then the request.
+                drop(listener.accept().unwrap());
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let out = run_where(&base, None, false, None, Path::new("/w"));
+        assert_eq!(out.code, 2, "{out:?}");
+        let out = run_where(&base, None, false, None, Path::new("/w"));
         assert_eq!(out.code, 5, "{out:?}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_base_directory_that_is_not_private_exits_2() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run_where(dir.path(), None, false, None, Path::new("/w"));
+        assert_eq!(out.code, 2, "{out:?}");
+        assert!(out.stderr.contains("not a private directory"), "{out:?}");
     }
 }

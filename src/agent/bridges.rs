@@ -1,7 +1,7 @@
 //! The pi bridges (docs/AGENT_ASK.md section 5): the live pi sessions in the
 //! bridge directory, and the choice of the one that gets a question.
 
-use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -9,7 +9,8 @@ use serde::Deserialize;
 use super::{Driver, Pinned};
 
 /// `<bridge dir>/<pid>.json` of one pi session (written by
-/// `nvtour-bridge.ts`). Fields that tuicr does not use are ignored.
+/// `nvtour-bridge.ts`). Fields that tuicr does not use are ignored, the
+/// `socket` field too: the socket is always `<bridge dir>/<pid>.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Bridge {
     pub pid: u32,
@@ -20,7 +21,9 @@ pub struct Bridge {
     pub session_id: String,
     #[serde(default)]
     pub cwd: String,
-    pub socket: String,
+    /// `<bridge dir>/<pid>.sock`, set by [`live_bridges`].
+    #[serde(skip)]
+    pub socket: PathBuf,
 }
 
 impl Bridge {
@@ -34,35 +37,25 @@ impl Bridge {
     }
 }
 
+/// The live bridges in `dir` (`registry::live_entries`: a private
+/// directory, `<pid>.json` with that pid, a socket that takes a connect).
+/// Sorted by pid.
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    super::registry::pid_alive(pid)
+pub fn live_bridges(dir: &Path) -> io::Result<Vec<Bridge>> {
+    Ok(
+        super::registry::live_entries(dir, |bridge: &Bridge| bridge.pid)?
+            .into_iter()
+            .map(|(pid, bridge)| Bridge {
+                socket: super::registry::socket_path(dir, pid),
+                ..bridge
+            })
+            .collect(),
+    )
 }
 
 #[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
-    false
-}
-
-/// The live bridges in `dir`: a `*.json` file that parses, whose pid is
-/// alive and whose socket exists. Sorted by pid.
-pub fn live_bridges(dir: &Path) -> Vec<Bridge> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut live: Vec<Bridge> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-        .filter_map(|path| {
-            let content = fs::read_to_string(&path).ok()?;
-            serde_json::from_str::<Bridge>(&content).ok()
-        })
-        .filter(|bridge| pid_alive(bridge.pid) && Path::new(&bridge.socket).exists())
-        .collect();
-    live.sort_by_key(|bridge| bridge.pid);
-    live.dedup_by_key(|bridge| bridge.pid);
-    live
+pub fn live_bridges(_dir: &Path) -> io::Result<Vec<Bridge>> {
+    Ok(Vec::new())
 }
 
 /// The result of [`choose`].
@@ -127,15 +120,6 @@ pub fn choose(
     }
 }
 
-/// The absolute path of the file of a place: `checkout` (the repo root)
-/// joined with `file`, else `cwd` joined with it.
-pub fn place_file_path(checkout: Option<&str>, cwd: &Path, file: &str) -> PathBuf {
-    match checkout.filter(|c| !c.is_empty()) {
-        Some(root) => Path::new(root).join(file),
-        None => cwd.join(file),
-    }
-}
-
 /// `path` with the home directory written as `~`.
 pub fn tilde(path: &str) -> String {
     let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
@@ -157,6 +141,7 @@ pub fn tilde(path: &str) -> String {
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::net::UnixListener;
 
     /// A pid that is surely dead: a child that has exited and was reaped.
@@ -173,56 +158,69 @@ pub(crate) mod tests {
             name: name.to_string(),
             session_id: String::new(),
             cwd: cwd.to_string(),
-            socket: format!("/nowhere/{pid}.sock"),
+            socket: PathBuf::from(format!("/nowhere/{pid}.sock")),
         }
     }
 
-    /// Write `<dir>/<pid>.json` for a bridge with the socket `socket`.
-    pub(crate) fn write_bridge(dir: &Path, pid: u32, name: &str, cwd: &str, socket: &Path) {
+    /// Write `<dir>/<pid>.json` for a bridge. Its `socket` field names
+    /// another path: tuicr must use `<dir>/<pid>.sock`.
+    pub(crate) fn write_bridge(dir: &Path, pid: u32, name: &str, cwd: &str) {
         let json = serde_json::json!({
             "pid": pid,
             "name": name,
             "session_id": "s1",
             "cwd": cwd,
-            "socket": socket.to_string_lossy(),
+            "socket": "/tmp/not-this.sock",
             "started": "2026-01-01T00:00:00.000Z",
         });
         fs::write(dir.join(format!("{pid}.json")), json.to_string()).unwrap();
     }
 
-    #[test]
-    fn only_live_bridges_with_a_socket_are_listed() {
+    /// A private bridge directory in a temp dir.
+    pub(crate) fn bridge_dir() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
+        let pi = dir.path().join("pi");
+        crate::agent::registry::ensure_private_dir(&pi).unwrap();
+        (dir, pi)
+    }
+
+    #[test]
+    fn only_bridges_whose_socket_listens_are_listed() {
+        let (_dir, dir) = bridge_dir();
+        let dir = dir.as_path();
         let live_pid = std::process::id();
-        let socket = dir.path().join("live.sock");
-        let _listener = UnixListener::bind(&socket).unwrap();
-        write_bridge(dir.path(), live_pid, "vega", "/w", &socket);
-        // A dead pid with a socket.
-        let dead = dead_pid();
-        write_bridge(dir.path(), dead, "rigel", "/w", &socket);
-        // A live pid (the parent of the test) without a socket.
+        let _listener = UnixListener::bind(dir.join(format!("{live_pid}.sock"))).unwrap();
+        write_bridge(dir, live_pid, "vega", "/w");
+        // A pid that is not alive here, with a socket that listens (a pi in
+        // another PID namespace): live.
+        let elsewhere = dead_pid();
+        let _other = UnixListener::bind(dir.join(format!("{elsewhere}.sock"))).unwrap();
+        write_bridge(dir, elsewhere, "rigel", "/w");
+        // A live pid (the parent of the test) whose socket refuses: a
+        // reused pid of a pi that was killed.
         let parent = std::os::unix::process::parent_id();
-        write_bridge(
-            dir.path(),
-            parent,
-            "deneb",
-            "/w",
-            &dir.path().join("missing.sock"),
-        );
+        drop(UnixListener::bind(dir.join(format!("{parent}.sock"))).unwrap());
+        write_bridge(dir, parent, "deneb", "/w");
         // Garbage and files that are not bridges.
-        fs::write(dir.path().join("1.json"), "not json").unwrap();
-        fs::write(dir.path().join("2.json"), "{\"name\": \"no pid\"}").unwrap();
-        fs::write(dir.path().join("notes.txt"), "{}").unwrap();
-        fs::create_dir(dir.path().join("names")).unwrap();
+        fs::write(dir.join("1.json"), "not json").unwrap();
+        fs::write(dir.join("2.json"), "{\"name\": \"no pid\"}").unwrap();
+        fs::write(dir.join("notes.txt"), "{}").unwrap();
+        fs::create_dir(dir.join("names")).unwrap();
 
-        let live = live_bridges(dir.path());
-        assert_eq!(live.len(), 1, "{live:?}");
-        assert_eq!(live[0].pid, live_pid);
-        assert_eq!(live[0].name, "vega");
-        assert_eq!(live[0].cwd, "/w");
-        assert_eq!(live[0].session_id, "s1");
+        let live = live_bridges(dir).unwrap();
+        let mut pids = vec![live_pid, elsewhere];
+        pids.sort();
+        assert_eq!(live.iter().map(|b| b.pid).collect::<Vec<_>>(), pids);
+        let vega = live.iter().find(|b| b.pid == live_pid).unwrap();
+        assert_eq!(vega.name, "vega");
+        assert_eq!(vega.cwd, "/w");
+        assert_eq!(vega.session_id, "s1");
+        assert_eq!(vega.socket, dir.join(format!("{live_pid}.sock")));
 
-        assert!(live_bridges(&dir.path().join("absent")).is_empty());
+        assert!(live_bridges(&dir.join("absent")).unwrap().is_empty());
+        // A directory that others can write: no bridge is trusted.
+        fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(live_bridges(dir).is_err());
     }
 
     fn three() -> Vec<Bridge> {
@@ -319,22 +317,6 @@ pub(crate) mod tests {
         assert_eq!(
             choose(&[], Some(Driver { pid: 1, seq: 1 }), None, None),
             Choice::None
-        );
-    }
-
-    #[test]
-    fn the_file_path_joins_the_checkout_else_the_cwd() {
-        assert_eq!(
-            place_file_path(Some("/repo"), Path::new("/cwd"), "src/a.rs"),
-            PathBuf::from("/repo/src/a.rs")
-        );
-        assert_eq!(
-            place_file_path(None, Path::new("/cwd"), "src/a.rs"),
-            PathBuf::from("/cwd/src/a.rs")
-        );
-        assert_eq!(
-            place_file_path(Some(""), Path::new("/cwd"), "a.rs"),
-            PathBuf::from("/cwd/a.rs")
         );
     }
 }

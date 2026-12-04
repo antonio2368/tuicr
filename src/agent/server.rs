@@ -141,10 +141,6 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
-    pub fn socket(&self) -> &Path {
-        &self.socket
-    }
-
     pub fn stop(&mut self) {
         let Some(thread) = self.thread.take() else {
             return;

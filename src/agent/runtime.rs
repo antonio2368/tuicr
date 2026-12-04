@@ -26,7 +26,7 @@ pub fn cleanup_after_panic() {
 
 fn remove_files(base: &Path, pid: u32, name: &str) {
     registry::remove_instance_files(base, pid);
-    registry::release_name(&registry::names_dir(base), name, pid);
+    registry::release_name(base, name, pid);
 }
 
 struct Runtime {
@@ -51,7 +51,6 @@ impl Runtime {
             repo_root: identity.repo_root.clone(),
             target: identity.target.clone(),
             slug: identity.slug.clone(),
-            socket: self.server.socket().to_string_lossy().into_owned(),
             started: self.started.clone(),
         }
     }
@@ -96,29 +95,34 @@ impl Agent {
         let pid = std::process::id();
         registry::ensure_private_dir(base).map_err(|e| format!("{}: {e}", base.display()))?;
         registry::remove_stale_instances(base);
-        let names = registry::names_dir(base);
-        let name = registry::claim_name(&names, pid, registry::random_start())
-            .map_err(|e| format!("cannot claim a tuicr ID: {e}"))?;
 
+        // The socket first: while it listens, the other instances see that
+        // our name (claimed next) is in use.
         let cwd = std::env::current_dir().unwrap_or_default();
-        let identity = Identity::new(app, &name, pid, &cwd);
-        let snapshot = Arc::new(Mutex::new(build_snapshot(app, identity.clone())));
+        let snapshot = Arc::new(Mutex::new(build_snapshot(
+            app,
+            Identity::new(app, "", pid, &cwd),
+        )));
         let (driver_tx, driver_rx) = mpsc::channel();
         let socket = registry::socket_path(base, pid);
-        let server = match server::spawn(
+        let mut server = server::spawn(
             &socket,
             Context {
                 snapshot: Arc::clone(&snapshot),
                 bridge_dir,
                 driver_tx,
             },
-        ) {
-            Ok(server) => server,
+        )
+        .map_err(|e| format!("{}: {e}", socket.display()))?;
+        let name = match registry::claim_name(base, pid, registry::random_start()) {
+            Ok(name) => name,
             Err(e) => {
-                registry::release_name(&names, &name, pid);
-                return Err(format!("{}: {e}", socket.display()));
+                server.stop();
+                return Err(format!("cannot claim a tuicr ID: {e}"));
             }
         };
+        let identity = Identity::new(app, &name, pid, &cwd);
+        *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = build_snapshot(app, identity.clone());
         let runtime = Runtime {
             base: base.to_path_buf(),
             pid,

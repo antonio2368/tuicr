@@ -501,7 +501,7 @@ fn readable_text_without_a_place_names_the_mode() {
     id.target_detail = String::new();
     assert_eq!(
         readable_text(&id, None, "help"),
-        "tuicr dunlin · /home/u · unstaged changes\nPlace: none (help)"
+        "tuicr dunlin · no local checkout · unstaged changes\nPlace: none (help)"
     );
 }
 
@@ -532,4 +532,29 @@ fn target_texts() {
     );
     app.diff_source = DiffSource::CommitRange(vec!["abc1234567".to_string()]);
     assert_eq!(target_text(&app), "commit abc1234");
+}
+
+#[test]
+fn a_pr_without_a_local_checkout_names_no_root() {
+    let mut app = app_with_lines();
+    // PR mode: the root is the synthetic forge identity, and the backend
+    // has no local checkout.
+    app.vcs_info.root_path = PathBuf::from("forge:github.com/o/r");
+    app.diff_source = pr_source("1a2b3c4d5e6f");
+    assert_eq!(checkout(&app), None);
+    let id = Identity::new(&app, "dunlin", 1, Path::new("/home/u/elsewhere"));
+    assert_eq!(id.repo_root, "");
+    app.diff_state.cursor_line = diff_row(&app, 2);
+    let place = place(&app).expect("a place");
+    assert_eq!(place.checkout, None);
+
+    let text = readable_text(&id, Some(&place), "normal");
+    assert!(
+        text.starts_with(
+            "tuicr dunlin · no local checkout · PR gh:o/r/pr/12 (head 1a2b3c4, base 9f8e7d6)\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("forge:"), "{text}");
+    assert!(!text.contains("/home/u/elsewhere"), "{text}");
 }

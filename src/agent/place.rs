@@ -846,8 +846,9 @@ fn note_text(text: &str) -> String {
 /// names the instance, the root and the target; then the place, its lines,
 /// its hunk and the comment or thread on it.
 pub fn readable_text(identity: &Identity, place: Option<&Place>, mode: &str) -> String {
+    // Paths are relative to the checkout; a PR without one has no root.
     let root = if identity.repo_root.is_empty() {
-        &identity.cwd
+        "no local checkout"
     } else {
         &identity.repo_root
     };

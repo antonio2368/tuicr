@@ -66,7 +66,9 @@ hint naming the right command:
 a bird name shown in its header (` tuicr dunlin `). The instance is the one
 named by `--id` / `ID`; else the one pinned for the current directory by
 `tuicr attach`; else the only one that runs; else the one whose checkout or
-working directory contains the current directory (the deepest one). `where`
+working directory contains the current directory (the deepest one). A TUI
+runs when its socket takes a connect (not when its pid is alive), and the
+directory must be private (this user, mode 700). `where`
 prints the file, the lines and the hunk under the cursor (or the visual
 selection) as text, or the whole JSON answer with `--json`. `attach` prints
 `attached to tuicr <ID> (<cwd>, <target>)`. See [AGENT_ASK.md](AGENT_ASK.md).
@@ -274,10 +276,10 @@ output passes through before tuicr's line.
 |---|---|
 | `0` | Success, including `--help` and `--version` |
 | `1` | Startup failure (not a repository, forge auth, missing PR, bad `--file` path) or a failed `review` / `update` command |
-| `2` | Usage error (unknown flag, conflicting flags, invalid `--appearance` value) or a theme that could not be resolved; for `where` / `attach` also a bad answer from the TUI, or a system without Unix sockets |
+| `2` | Usage error (unknown flag, conflicting flags, invalid `--appearance` value) or a theme that could not be resolved; for `where` / `attach` also a bad answer from the TUI (an error, or a line that is not JSON), a socket directory that is not private, or a system without Unix sockets |
 | `3` | `where` / `attach`: more than one TUI runs and none matches uniquely; stderr lists `<ID>  <cwd>  <target>` of each |
 | `4` | `where` / `attach`: no TUI runs, or no live TUI has the given ID |
-| `5` | `where`: the socket of the TUI failed (timeout 3 s) |
+| `5` | `where`: the socket of the TUI failed after it took the connect (no answer within 3 s, or it closed without an answer) |
 
 ## Not provided
 
