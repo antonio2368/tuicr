@@ -962,6 +962,7 @@ fn dispatch_action(app: &mut App, action: Action) {
         InputMode::ThemePicker => handle_theme_picker_action(app, action),
         InputMode::AskPrompt => handler::handle_ask_prompt_action(app, action),
         InputMode::AskBridgePicker => handler::handle_ask_bridge_picker_action(app, action),
+        InputMode::Answers => tuicr::agent::answers_view::handle_answers_action(app, action),
         InputMode::Normal => match app.focused_panel {
             FocusedPanel::FileList => handle_file_list_action(app, action),
             FocusedPanel::Comments => handle_comment_navigator_action(app, action),

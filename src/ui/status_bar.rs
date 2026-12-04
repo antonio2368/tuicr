@@ -349,6 +349,7 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             InputMode::SubmitActionPicker => " SUBMIT ".to_string(),
             InputMode::ThemePicker => " THEME ".to_string(),
             InputMode::AskPrompt | InputMode::AskBridgePicker => " ASK ".to_string(),
+            InputMode::Answers => " ANSWERS ".to_string(),
         };
 
         let mode_span = Span::styled(mode_str, styles::mode_style(theme));
@@ -369,6 +370,10 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 ),
                 // On a reply draft the keys are about the draft; on a remote
                 // thread row they are about replying.
+                // On an answer box from pi (this fork).
+                InputMode::Normal if app.agent_answer_idx_at_cursor().is_some() => Cow::Borrowed(
+                    "   Y/y copy answer \u{00b7} dd remove \u{00b7} <leader>a ask again \u{00b7} :answers list",
+                ),
                 InputMode::Normal if app.cursor_on_reply_draft() => Cow::Borrowed(
                     "   i edit \u{00b7} dd delete \u{00b7} Y copy \u{00b7} c reply \u{00b7} j/k scroll \u{00b7} ? help",
                 ),
@@ -400,6 +405,9 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 InputMode::Summary => {
                     Cow::Borrowed("   j/k select \u{00b7} \u{21b5} jump \u{00b7} q/esc close")
                 }
+                InputMode::Answers => Cow::Borrowed(
+                    "   j/k select \u{00b7} \u{21b5} jump \u{00b7} d remove \u{00b7} q/esc close",
+                ),
                 InputMode::Confirm => Cow::Borrowed("   y yes \u{00b7} n no"),
                 InputMode::CommitSelect => Cow::Borrowed(
                     "   j/k navigate \u{00b7} space select \u{00b7} \u{21b5} confirm \u{00b7} esc back",

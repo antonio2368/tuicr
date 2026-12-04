@@ -575,6 +575,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                "  y/Y, dd   ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("On an answer box from pi: copy / remove the answer"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "  i         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
@@ -806,6 +813,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw("Ask pi about the cursor line; :ask <question> sends at once"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  :answers  ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("List the answers from pi (j/k, Enter jump, d remove); :answers clear"),
         ]),
         Line::from(vec![
             Span::styled(

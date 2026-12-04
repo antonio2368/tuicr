@@ -11,7 +11,9 @@
 //! name, the driver, the pinned bridge, the open prompt) is [`AgentState`]
 //! on `App::agent`; the answers are `App::agent_answers` (see [`answers`]).
 
+pub mod answer_box;
 pub mod answers;
+pub mod answers_view;
 pub mod ask;
 pub mod bridges;
 pub mod place;
@@ -68,6 +70,13 @@ pub struct AgentState {
     /// Set when an answer was added, removed or changed (see
     /// `App::agent_answers_changed`).
     pub answers_dirty: bool,
+    /// `(id, rows)` of each answer box when the annotations were last built
+    /// (see `App::rebuild_for_answers`).
+    pub answer_layout: Vec<(String, usize)>,
+    /// The last redraw for an open question (see `App::poll_ask_events`).
+    pub last_answer_redraw: Option<std::time::Instant>,
+    /// The state of the `:answers` list.
+    pub answers_view: answers_view::AnswersViewState,
     seq: u64,
 }
 

@@ -1161,6 +1161,24 @@ impl App {
         // line_annotations.len() and scroll/cursor math drifts.
         let commit_set = self.selected_commit_set();
 
+        // Answer boxes from pi (this fork): the same index as the builder.
+        let answer_index = if self.agent_answers.is_empty() {
+            crate::agent::answer_box::AnswerIndex::default()
+        } else {
+            self.agent_answer_index(Some(path.to_string_lossy().as_ref()))
+        };
+        let answers = answer_index.file(path);
+        let answer_rows = |old: Option<u32>, new: Option<u32>| {
+            answers.map_or(0, |answers| answers.rows_at(old, new))
+        };
+        if let Some(answers) = answers {
+            comment_lines += answers
+                .file_only()
+                .iter()
+                .map(|(_, rows)| rows)
+                .sum::<usize>();
+        }
+
         if let Some(review) = self.session.files.get(path) {
             for comment in &review.file_comments {
                 if !Self::comment_visible_with(comment, commit_set.as_ref()) {
@@ -1196,6 +1214,13 @@ impl App {
                     let remaining = (gap as usize).saturating_sub(top_len + bot_len);
                     content_lines += top_len + bot_len;
                     content_lines += gap_annotation_line_count(hunk_idx == 0, false, remaining);
+                    if answers.is_some() {
+                        for ctx_idx in 0..top_len + bot_len {
+                            if let Some(line) = self.get_expanded_line(&gap_id, ctx_idx) {
+                                comment_lines += answer_rows(line.old_lineno, line.new_lineno);
+                            }
+                        }
+                    }
                 }
 
                 // Hunk header + diff lines
@@ -1260,6 +1285,8 @@ impl App {
                                     .copied()
                                     .unwrap_or(0);
                             }
+                            comment_lines +=
+                                answer_rows(diff_line.old_lineno, diff_line.new_lineno);
                         }
                     }
                     DiffViewMode::SideBySide => {
@@ -1299,6 +1326,8 @@ impl App {
                                             .copied()
                                             .unwrap_or(0);
                                     }
+                                    comment_lines +=
+                                        answer_rows(diff_line.old_lineno, diff_line.new_lineno);
                                     i += 1;
                                 }
                                 LineOrigin::Deletion => {
@@ -1386,6 +1415,12 @@ impl App {
                                                 .unwrap_or(0);
                                         }
                                     }
+                                    for line in &lines[del_start..del_end] {
+                                        comment_lines += answer_rows(line.old_lineno, None);
+                                    }
+                                    for line in &lines[add_start..add_end] {
+                                        comment_lines += answer_rows(None, line.new_lineno);
+                                    }
 
                                     i = add_end;
                                 }
@@ -1417,6 +1452,7 @@ impl App {
                                             .copied()
                                             .unwrap_or(0);
                                     }
+                                    comment_lines += answer_rows(None, diff_line.new_lineno);
 
                                     i += 1;
                                 }
@@ -1444,6 +1480,13 @@ impl App {
                     let remaining = gap.saturating_sub(top_len + bot_len);
                     content_lines += top_len + bot_len;
                     content_lines += gap_annotation_line_count(false, true, remaining);
+                    if answers.is_some() {
+                        for ctx_idx in 0..top_len + bot_len {
+                            if let Some(line) = self.get_expanded_line(&eof_gap_id, ctx_idx) {
+                                comment_lines += answer_rows(line.old_lineno, line.new_lineno);
+                            }
+                        }
+                    }
                 }
             }
         }

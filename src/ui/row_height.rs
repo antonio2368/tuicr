@@ -91,6 +91,31 @@ pub(crate) fn annotation_row_height(app: &App, idx: usize) -> usize {
             .map_or(1, |line| formatted_line_height(line, viewport_width))
         }
 
+        // An answer box from pi is pre-wrapped to the comment width; only a
+        // very narrow viewport can wrap its rows (the prefixes take 8 cells).
+        AnnotatedLine::AgentAnswerLine {
+            answer_idx, row, ..
+        } => {
+            let width = app.diff_state.viewport_width.saturating_sub(1);
+            if width >= crate::agent::answer_box::MIN_FITTING_WIDTH {
+                return 1;
+            }
+            app.agent_answers
+                .get(*answer_idx)
+                .and_then(|answer| {
+                    crate::agent::answer_box::format_answer_box(
+                        &app.theme,
+                        answer,
+                        chrono::Local::now(),
+                        width,
+                        app.render_markdown,
+                    )
+                    .into_iter()
+                    .nth(*row)
+                })
+                .map_or(1, |line| formatted_line_height(line, viewport_width))
+        }
+
         // Pre-wrapped by comment_panel::wrap_segments to inner width - 1.
         AnnotatedLine::ReviewComment { .. }
         | AnnotatedLine::FileComment { .. }
@@ -429,6 +454,7 @@ fn full_row_text(app: &App, idx: usize, annotation: &AnnotatedLine) -> String {
         | AnnotatedLine::LineComment { .. }
         | AnnotatedLine::IssueComment { .. }
         | AnnotatedLine::ReplyDraft { .. }
+        | AnnotatedLine::AgentAnswerLine { .. }
         | AnnotatedLine::RemoteThreadLine { .. } => indicator.to_string(),
     }
 }
@@ -724,6 +750,30 @@ mod tests {
             .iter()
             .position(|f| f.display_path().as_path() == Path::new("src/lib.rs"))
             .expect("code file present");
+        // Answers from pi (this fork): after the thread of line 31, on the
+        // file, and on an expanded context line (33, expanded below).
+        use crate::agent::answers::{AgentAnswer, AnswerAnchor, AnswerState};
+        for (id, line, text) in [
+            ("a1", Some(31), "a **long** answer with `code` ".repeat(10)),
+            ("a2", None, "about the file".to_string()),
+            ("a3", Some(33), "partial".to_string()),
+        ] {
+            app.agent_answers.push(AgentAnswer::for_test(
+                id,
+                "a question that is long enough to wrap in a narrow view",
+                AnswerAnchor {
+                    path: "src/lib.rs".to_string(),
+                    line,
+                    side: LineSide::New,
+                },
+                if id == "a3" {
+                    AnswerState::Answering
+                } else {
+                    AnswerState::Done
+                },
+                &text,
+            ));
+        }
         // Partially expand the gap between hunk 1 and hunk 2 so we get both
         // an Expander row and ExpandedContext rows.
         app.expand_gap(
@@ -810,6 +860,7 @@ mod tests {
             AnnotatedLine::FileComment { .. } => Some("FileComment"),
             AnnotatedLine::RemoteThreadLine { .. } => Some("RemoteThreadLine"),
             AnnotatedLine::ReplyDraft { .. } => Some("ReplyDraft"),
+            AnnotatedLine::AgentAnswerLine { .. } => Some("AgentAnswerLine"),
             AnnotatedLine::Spacing => Some("Spacing"),
             AnnotatedLine::BinaryOrEmpty { .. } => Some("BinaryOrEmpty"),
             AnnotatedLine::ReviewedBanner { .. } => Some("ReviewedBanner"),
@@ -843,6 +894,7 @@ mod tests {
             "FileComment",
             "RemoteThreadLine",
             "ReplyDraft",
+            "AgentAnswerLine",
             "Spacing",
             "BinaryOrEmpty",
         ]
@@ -889,6 +941,32 @@ mod tests {
             assert_coverage(&app, DiffViewMode::Unified);
             assert_remote_rows_wrap(&app);
             assert_parity(&app);
+        }
+    }
+
+    #[test]
+    fn parity_answer_rows_at_narrow_widths() {
+        for mode in [DiffViewMode::Unified, DiffViewMode::SideBySide] {
+            for width in 4..=40u16 {
+                let mut app = make_app();
+                app.set_diff_wrap(true);
+                render_diff(&mut app, mode, width + 2, 3000);
+                let mut seen = 0;
+                for (ann_idx, observed) in observed_heights(&app) {
+                    if matches!(
+                        app.line_annotations.get(ann_idx),
+                        Some(AnnotatedLine::AgentAnswerLine { .. })
+                    ) {
+                        seen += 1;
+                        assert_eq!(
+                            annotation_row_height(&app, ann_idx),
+                            observed,
+                            "width={width} {mode:?} annotation {ann_idx}"
+                        );
+                    }
+                }
+                assert!(seen > 0, "width={width} {mode:?}");
+            }
         }
     }
 

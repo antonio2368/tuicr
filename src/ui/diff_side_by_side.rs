@@ -345,6 +345,8 @@ struct SideBySideContext<'a> {
     visible_start: usize,
     visible_end: usize,
     search_style: Style,
+    /// Where the answer boxes from pi go (this fork).
+    answers: &'a crate::agent::answer_box::AnswerIndex,
 }
 
 impl SideBySideContext<'_> {
@@ -376,7 +378,7 @@ impl SideBySideContext<'_> {
     }
 }
 
-pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(crate) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focused_panel == FocusedPanel::Diff;
 
     // When the diff is the only pane, drop the frame entirely — including its
@@ -414,6 +416,7 @@ pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
         && !app.comment_is_review_level;
 
     let (visible_start, visible_end) = crate::ui::diff_view::diff_visible_range(app, inner);
+    let answer_index = app.agent_answer_index(None);
 
     let ctx = SideBySideContext {
         app,
@@ -435,6 +438,7 @@ pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
         visible_start,
         visible_end,
         search_style: styles::search_match_style(&app.theme),
+        answers: &answer_index,
     };
 
     // Build all diff lines for side-by-side view
@@ -799,6 +803,18 @@ pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
             }
         }
 
+        // Answers from pi about the file as a whole.
+        if let Some(answers) = ctx.answers.file(path) {
+            crate::agent::answer_box::append_answer_boxes(
+                app,
+                answers.file_only(),
+                &mut lines,
+                &mut line_idx,
+                ctx.current_line_idx,
+                (ctx.visible_start, ctx.visible_end),
+            );
+        }
+
         if file.is_too_large || file.is_binary || file.hunks.is_empty() {
             let indicator = cursor_indicator_spaced(line_idx, ctx.current_line_idx);
             lines.push(Line::from(vec![
@@ -845,13 +861,21 @@ pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
                             if !ctx.is_visible(line_idx) {
                                 lines.push(Line::default());
                                 line_idx += 1;
-                                continue;
+                            } else {
+                                render_sbs_expanded_context_line(
+                                    &mut lines,
+                                    &mut line_idx,
+                                    expanded_line,
+                                    &ctx,
+                                );
                             }
-                            render_sbs_expanded_context_line(
-                                &mut lines,
-                                &mut line_idx,
-                                expanded_line,
+                            line_idx = add_answers_to_row(
                                 &ctx,
+                                file_idx,
+                                expanded_line.old_lineno,
+                                expanded_line.new_lineno,
+                                line_idx,
+                                &mut lines,
                             );
                         }
                     }
@@ -918,13 +942,21 @@ pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
                             if !ctx.is_visible(line_idx) {
                                 lines.push(Line::default());
                                 line_idx += 1;
-                                continue;
+                            } else {
+                                render_sbs_expanded_context_line(
+                                    &mut lines,
+                                    &mut line_idx,
+                                    expanded_line,
+                                    &ctx,
+                                );
                             }
-                            render_sbs_expanded_context_line(
-                                &mut lines,
-                                &mut line_idx,
-                                expanded_line,
+                            line_idx = add_answers_to_row(
                                 &ctx,
+                                file_idx,
+                                expanded_line.old_lineno,
+                                expanded_line.new_lineno,
+                                line_idx,
+                                &mut lines,
                             );
                         }
                     }
@@ -1001,6 +1033,14 @@ pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
                             expanded_line,
                             &ctx,
                         );
+                        line_idx = add_answers_to_row(
+                            &ctx,
+                            file_idx,
+                            expanded_line.old_lineno,
+                            expanded_line.new_lineno,
+                            line_idx,
+                            &mut lines,
+                        );
                     }
                 }
 
@@ -1033,6 +1073,14 @@ pub(super) fn render_side_by_side_diff(frame: &mut Frame, app: &mut App, area: R
                             &mut line_idx,
                             expanded_line,
                             &ctx,
+                        );
+                        line_idx = add_answers_to_row(
+                            &ctx,
+                            file_idx,
+                            expanded_line.old_lineno,
+                            expanded_line.new_lineno,
+                            line_idx,
+                            &mut lines,
                         );
                     }
                 }
@@ -1547,6 +1595,14 @@ fn render_context_line_side_by_side(
             }
         }
     }
+    let line_idx = add_answers_to_row(
+        ctx,
+        file_idx,
+        diff_line.old_lineno,
+        diff_line.new_lineno,
+        line_idx,
+        lines,
+    );
 
     (line_idx, cursor_info_out)
 }
@@ -1755,6 +1811,14 @@ fn render_deletion_addition_pair_side_by_side(
                 }
             }
         }
+        line_idx = add_answers_to_row(
+            ctx,
+            file_idx,
+            del_opt.and_then(|line| line.old_lineno),
+            add_opt.and_then(|line| line.new_lineno),
+            line_idx,
+            lines,
+        );
     }
 
     (line_idx, add_end, cursor_info_out)
@@ -1859,6 +1923,7 @@ fn render_standalone_addition_side_by_side(
             }
         }
     }
+    let line_idx = add_answers_to_row(ctx, file_idx, None, diff_line.new_lineno, line_idx, lines);
 
     (line_idx, cursor_info_out)
 }
@@ -1923,6 +1988,15 @@ fn render_commit_message_line_side_by_side(
             }
         }
     }
+    // As the annotation builder, which sees a context line here.
+    let line_idx = add_answers_to_row(
+        ctx,
+        file_idx,
+        diff_line.old_lineno,
+        diff_line.new_lineno,
+        line_idx,
+        lines,
+    );
 
     (line_idx, cursor_info_out)
 }
@@ -2084,6 +2158,35 @@ fn add_remote_threads_to_line(
         );
     }
     (line_idx, cursor_info_out)
+}
+
+/// Render the answer boxes from pi after a row with these numbers (after its
+/// comments and threads, as the annotation builder). Returns the new row.
+fn add_answers_to_row(
+    ctx: &SideBySideContext,
+    file_idx: usize,
+    old: Option<u32>,
+    new: Option<u32>,
+    mut line_idx: usize,
+    lines: &mut Vec<Line>,
+) -> usize {
+    let Some(answers) = ctx
+        .app
+        .diff_files
+        .get(file_idx)
+        .and_then(|file| ctx.answers.file(file.display_path()))
+    else {
+        return line_idx;
+    };
+    crate::agent::answer_box::append_answer_boxes(
+        ctx.app,
+        &answers.at(old, new),
+        lines,
+        &mut line_idx,
+        ctx.current_line_idx,
+        (ctx.visible_start, ctx.visible_end),
+    );
+    line_idx
 }
 
 fn add_comments_to_line(

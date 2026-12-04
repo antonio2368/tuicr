@@ -352,7 +352,7 @@ pub(super) fn diff_stat_title(app: &App) -> Line<'static> {
     ])
 }
 
-pub(super) fn cursor_indicator(line_idx: usize, current_line_idx: usize) -> &'static str {
+pub(crate) fn cursor_indicator(line_idx: usize, current_line_idx: usize) -> &'static str {
     if line_idx == current_line_idx {
         "▶"
     } else {

@@ -232,6 +232,7 @@ pub fn mode_name(app: &App) -> &'static str {
         InputMode::ThemePicker => "theme picker",
         InputMode::AskPrompt => "ask",
         InputMode::AskBridgePicker => "ask picker",
+        InputMode::Answers => "answers",
     }
 }
 
@@ -674,6 +675,18 @@ fn cursor_place(app: &App) -> Option<Place> {
         }
         AnnotatedLine::RemoteThreadLine { .. } | AnnotatedLine::ReplyDraft { .. } => {
             thread_place(app, app.thread_idx_at_cursor()?)
+        }
+        // An answer box: the place of its anchor (a question that follows).
+        AnnotatedLine::AgentAnswerLine {
+            file_idx,
+            answer_idx,
+            ..
+        } => {
+            let anchor = &app.agent_answers.get(*answer_idx)?.anchor;
+            match anchor.line {
+                Some(line) => anchored_place(app, *file_idx, anchor.side, line, line),
+                None => file_place(app, *file_idx, PlaceKind::Cursor),
+            }
         }
         AnnotatedLine::HunkHeader { file_idx, hunk_idx } => {
             let mut place = file_place(app, *file_idx, PlaceKind::Cursor)?;

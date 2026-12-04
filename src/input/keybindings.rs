@@ -169,6 +169,8 @@ pub enum Action {
 
     /// `a` in visual mode — ask pi about the selection (docs/AGENT_ASK.md).
     AskAgent,
+    /// `:answers` list: remove the selected answer (`d`).
+    AnswersRemove,
 
     // No-op
     None,
@@ -204,6 +206,7 @@ pub fn map_key_to_action_with_q_quits(
         InputMode::ThemePicker => map_theme_picker_mode(key),
         InputMode::AskPrompt => map_search_mode(key),
         InputMode::AskBridgePicker => map_ask_bridge_picker_mode(key),
+        InputMode::Answers => map_answers_mode(key),
     }
 }
 
@@ -603,6 +606,14 @@ fn map_theme_picker_mode(key: KeyEvent) -> Action {
         (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => Action::CursorUp(1),
         (KeyCode::Char('/'), KeyModifiers::NONE) => Action::ThemePickerFilter,
         _ => Action::None,
+    }
+}
+
+/// Key map of the `:answers` list (`InputMode::Answers`).
+fn map_answers_mode(key: KeyEvent) -> Action {
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('d'), KeyModifiers::NONE) => Action::AnswersRemove,
+        _ => map_summary_mode(key),
     }
 }
 

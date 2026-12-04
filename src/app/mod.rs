@@ -359,6 +359,15 @@ pub enum AnnotatedLine {
     /// standalone box in the review-comments section when the thread is not
     /// shown (see `App::orphan_reply_indices`).
     ReplyDraft { reply_idx: usize },
+    /// Row `row` of the inline box of an answer from pi (`answer_idx` is the
+    /// index into `App::agent_answers`). Local to this fork (see
+    /// `docs/AGENT_ASK.md` section 7 and `src/agent/answer_box.rs`). An
+    /// answer is not a comment: it is never in the review session.
+    AgentAnswerLine {
+        file_idx: usize,
+        answer_idx: usize,
+        row: usize,
+    },
     /// Binary or empty file indicator
     BinaryOrEmpty { file_idx: usize },
     /// Spacing between files
@@ -477,6 +486,7 @@ pub fn annotation_file_idx(annotation: &AnnotatedLine) -> Option<usize> {
         | AnnotatedLine::DiffLine { file_idx, .. }
         | AnnotatedLine::SideBySideLine { file_idx, .. }
         | AnnotatedLine::LineComment { file_idx, .. }
+        | AnnotatedLine::AgentAnswerLine { file_idx, .. }
         | AnnotatedLine::BinaryOrEmpty { file_idx } => Some(*file_idx),
         AnnotatedLine::PrInfoLine { .. }
         | AnnotatedLine::IssueCommentsHeader
@@ -615,6 +625,9 @@ pub enum InputMode {
     AskPrompt,
     /// The picker of the pi session for an ask, when the choice is not clear.
     AskBridgePicker,
+    /// `:answers`: the list of the answers from pi, in place of the diff
+    /// (like `Summary`). See `docs/AGENT_ASK.md` section 7.
+    Answers,
 }
 
 /// CommandCompletionState keeps one Tab-completion run anchored to the text
@@ -1612,11 +1625,19 @@ pub enum CommentNavigatorKey {
     Reply {
         reply_idx: usize,
     },
+    /// The inline box of an answer from pi (index into `agent_answers`).
+    Answer {
+        answer_idx: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommentNavigatorKind {
     Local(CommentType),
+    /// An answer from pi; `question` is the question, cut.
+    Answer {
+        question: String,
+    },
     /// A remote thread. `has_draft` marks a thread with a local reply draft.
     Remote {
         muted: bool,

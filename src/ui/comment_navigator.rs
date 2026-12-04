@@ -80,6 +80,17 @@ fn render_comment_row(app: &App, item: &CommentNavigatorItem) -> Line<'static> {
             let marker = if *has_draft { "R*" } else { "R" };
             (marker.to_string(), style)
         }
+        // An answer from pi: the compass and the question (no location).
+        CommentNavigatorKind::Answer { question } => {
+            let style = Style::default()
+                .fg(app.theme.branch_name)
+                .add_modifier(Modifier::BOLD);
+            return Line::from(vec![
+                Span::styled(crate::agent::answer_box::ANSWER_ICON, style),
+                Span::raw(" "),
+                Span::styled(question.clone(), styles::dim_style(&app.theme)),
+            ]);
+        }
     };
 
     let dim_style = styles::dim_style(&app.theme);

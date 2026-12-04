@@ -8,7 +8,7 @@
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 
@@ -171,6 +171,37 @@ impl AgentAnswer {
         }
     }
 
+    /// An answer with no connection, for tests of the boxes and the list.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        id: &str,
+        question: &str,
+        anchor: AnswerAnchor,
+        state: AnswerState,
+        text: &str,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            question: question.to_string(),
+            place_label: match anchor.line {
+                Some(line) => format!("{}:{line}", anchor.path),
+                None => anchor.path.clone(),
+            },
+            anchor,
+            bridge: AnswerBridge {
+                pid: 1,
+                name: "vega".to_string(),
+                cwd: "/repo".to_string(),
+            },
+            state,
+            text: text.to_string(),
+            reason: None,
+            asked_at: Local::now(),
+            events: None,
+            connection: None,
+        }
+    }
+
     /// Apply all events that came. Returns true when something changed.
     fn drain(&mut self) -> bool {
         let mut changed = false;
@@ -222,6 +253,10 @@ pub fn cut(text: &str, max: usize) -> String {
 
 /// How long the bridge may take for its first line.
 const FIRST_LINE_TIMEOUT: Duration = ask::FIRST_LINE_TIMEOUT;
+
+/// While a question is open and no event comes, the screen is drawn again
+/// this often (the elapsed time in the box heading).
+pub const OPEN_REDRAW_INTERVAL: Duration = Duration::from_millis(500);
 
 impl App {
     /// `<leader>a`: ask about the place under the cursor (diff focus only).
@@ -405,9 +440,15 @@ impl App {
     }
 
     /// Apply the events of all open questions. Returns true when the screen
-    /// must be drawn again: something changed, or a question is still open
-    /// (so the state on screen moves on each tick).
+    /// must be drawn again: an event changed something, or a question is
+    /// open and the last redraw for it is [`OPEN_REDRAW_INTERVAL`] old (the
+    /// elapsed time in the heading moves on).
     pub fn poll_ask_events(&mut self) -> bool {
+        self.poll_ask_events_at(Instant::now())
+    }
+
+    /// [`App::poll_ask_events`] at the time `now` (tests set it).
+    pub fn poll_ask_events_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
         let mut finished: Vec<usize> = Vec::new();
         for (idx, answer) in self.agent_answers.iter_mut().enumerate() {
@@ -442,15 +483,29 @@ impl App {
         }
         if changed {
             self.agent_answers_changed();
+            self.agent.last_answer_redraw = Some(now);
+            return true;
         }
-        changed || self.has_open_questions()
+        if !self.has_open_questions() {
+            self.agent.last_answer_redraw = None;
+            return false;
+        }
+        match self.agent.last_answer_redraw {
+            Some(last) if now.saturating_duration_since(last) < OPEN_REDRAW_INTERVAL => false,
+            _ => {
+                self.agent.last_answer_redraw = Some(now);
+                true
+            }
+        }
     }
 
     /// The hook for a change of the answers (added, removed, a new state or
-    /// text). Phase B2 rebuilds the annotations here (the inline boxes);
-    /// for now it only sets `agent.answers_dirty`.
+    /// text): rebuild the annotations when a box appeared, went away or
+    /// changed its height (`App::rebuild_for_answers`, which keeps the
+    /// cursor on its row). A change inside a box is only drawn again.
     pub fn agent_answers_changed(&mut self) {
         self.agent.answers_dirty = true;
+        self.rebuild_for_answers();
     }
 
     /// Remove the answer `id`; an open question's connection is closed.

@@ -1,5 +1,8 @@
 use super::*;
 
+/// The expanded context lines of the gaps (`App::expanded_top` / `_bottom`).
+type ExpandedLines = HashMap<GapId, Vec<DiffLine>>;
+
 impl App {
     /// Ensure the file line count cache is populated for a given file.
     pub(in crate::app) fn ensure_file_line_count_cached(&mut self, file_idx: usize) {
@@ -123,6 +126,10 @@ impl App {
         // suppressed don't appear in this map at all, so no annotations
         // are emitted for them.
         let remote_index = self.build_remote_thread_index();
+        // The inline boxes of the answers from pi (this fork), with their
+        // rows at the current width.
+        let answer_index = self.agent_answer_index(None);
+        self.note_answer_layout(&answer_index);
         // Commit-selection filter: comments scoped to a commit outside the
         // current inline selection are hidden. `None` => no selector, show all.
         let commit_set = self.selected_commit_set();
@@ -234,6 +241,7 @@ impl App {
                 continue;
             }
             let path = file.display_path();
+            let file_answers = answer_index.file(path);
 
             // File header (only when shown — same gate as the renderer).
             if !self.is_single_file_view {
@@ -268,6 +276,15 @@ impl App {
                         });
                     }
                 }
+            }
+
+            // Answers from pi about the file as a whole.
+            if let Some(answers) = file_answers {
+                crate::agent::answer_box::push_answer_annotations(
+                    &mut self.line_annotations,
+                    file_idx,
+                    answers.file_only(),
+                );
             }
 
             if file.is_binary || file.hunks.is_empty() {
@@ -312,6 +329,13 @@ impl App {
                                 gap_id: gap_id.clone(),
                                 line_idx: ctx_idx,
                             });
+                            Self::push_expanded_answers(
+                                &mut self.line_annotations,
+                                (&self.expanded_top, &self.expanded_bottom),
+                                file_answers,
+                                &gap_id,
+                                ctx_idx,
+                            );
                             ctx_idx += 1;
                         }
 
@@ -358,6 +382,13 @@ impl App {
                                 gap_id: gap_id.clone(),
                                 line_idx: ctx_idx,
                             });
+                            Self::push_expanded_answers(
+                                &mut self.line_annotations,
+                                (&self.expanded_top, &self.expanded_bottom),
+                                file_answers,
+                                &gap_id,
+                                ctx_idx,
+                            );
                             ctx_idx += 1;
                         }
                     }
@@ -382,6 +413,7 @@ impl App {
                                 &self.forge_review_threads,
                                 &remote_index,
                                 &reply_rows,
+                                file_answers,
                                 self.diff_state.viewport_width,
                                 commit_set.as_ref(),
                                 &self.theme,
@@ -399,6 +431,7 @@ impl App {
                                 &self.forge_review_threads,
                                 &remote_index,
                                 &reply_rows,
+                                file_answers,
                                 self.diff_state.viewport_width,
                                 commit_set.as_ref(),
                                 &self.theme,
@@ -434,6 +467,13 @@ impl App {
                                 gap_id: eof_gap_id.clone(),
                                 line_idx: ctx_idx,
                             });
+                            Self::push_expanded_answers(
+                                &mut self.line_annotations,
+                                (&self.expanded_top, &self.expanded_bottom),
+                                file_answers,
+                                &eof_gap_id,
+                                ctx_idx,
+                            );
                             ctx_idx += 1;
                         }
 
@@ -457,6 +497,13 @@ impl App {
                                 gap_id: eof_gap_id.clone(),
                                 line_idx: ctx_idx,
                             });
+                            Self::push_expanded_answers(
+                                &mut self.line_annotations,
+                                (&self.expanded_top, &self.expanded_bottom),
+                                file_answers,
+                                &eof_gap_id,
+                                ctx_idx,
+                            );
                             ctx_idx += 1;
                         }
                     }
@@ -468,6 +515,35 @@ impl App {
         }
 
         self.refresh_search_matches();
+    }
+
+    /// The answer boxes after expanded context line `ctx_idx` of `gap_id`
+    /// (top lines first, then the bottom ones, as the annotations count).
+    fn push_expanded_answers(
+        annotations: &mut Vec<AnnotatedLine>,
+        expanded: (&ExpandedLines, &ExpandedLines),
+        answers: Option<&crate::agent::answer_box::FileAnswers>,
+        gap_id: &GapId,
+        ctx_idx: usize,
+    ) {
+        let Some(answers) = answers else {
+            return;
+        };
+        let (top, bottom) = expanded;
+        let top_len = top.get(gap_id).map_or(0, Vec::len);
+        let line = if ctx_idx < top_len {
+            top.get(gap_id).and_then(|v| v.get(ctx_idx))
+        } else {
+            bottom.get(gap_id).and_then(|v| v.get(ctx_idx - top_len))
+        };
+        let Some(line) = line else {
+            return;
+        };
+        crate::agent::answer_box::push_answer_annotations(
+            annotations,
+            gap_id.file_idx,
+            &answers.at(line.old_lineno, line.new_lineno),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -779,6 +855,7 @@ impl App {
         remote_threads: &[crate::forge::remote_comments::RemoteReviewThread],
         remote_index: &RemoteThreadIndex,
         reply_rows: &ReplyRows,
+        answers: Option<&crate::agent::answer_box::FileAnswers>,
         viewport_width: usize,
         commit_set: Option<&std::collections::HashSet<String>>,
         theme: &crate::theme::Theme,
@@ -846,6 +923,15 @@ impl App {
                     render_markdown,
                 );
             }
+
+            // Answers from pi on this row, after its comments and threads.
+            if let Some(answers) = answers {
+                crate::agent::answer_box::push_answer_annotations(
+                    annotations,
+                    file_idx,
+                    &answers.at(diff_line.old_lineno, diff_line.new_lineno),
+                );
+            }
         }
     }
 
@@ -861,6 +947,7 @@ impl App {
         remote_threads: &[crate::forge::remote_comments::RemoteReviewThread],
         remote_index: &RemoteThreadIndex,
         reply_rows: &ReplyRows,
+        answers: Option<&crate::agent::answer_box::FileAnswers>,
         viewport_width: usize,
         commit_set: Option<&std::collections::HashSet<String>>,
         theme: &crate::theme::Theme,
@@ -904,6 +991,13 @@ impl App {
                             theme,
                             viewport_width,
                             render_markdown,
+                        );
+                    }
+                    if let Some(answers) = answers {
+                        crate::agent::answer_box::push_answer_annotations(
+                            annotations,
+                            file_idx,
+                            &answers.at(diff_line.old_lineno, diff_line.new_lineno),
                         );
                     }
 
@@ -1003,6 +1097,13 @@ impl App {
                                 render_markdown,
                             );
                         }
+                        if let Some(answers) = answers {
+                            crate::agent::answer_box::push_answer_annotations(
+                                annotations,
+                                file_idx,
+                                &answers.at(old_lineno, new_lineno),
+                            );
+                        }
                     }
 
                     i = add_end;
@@ -1040,6 +1141,13 @@ impl App {
                             theme,
                             viewport_width,
                             render_markdown,
+                        );
+                    }
+                    if let Some(answers) = answers {
+                        crate::agent::answer_box::push_answer_annotations(
+                            annotations,
+                            file_idx,
+                            &answers.at(None, diff_line.new_lineno),
                         );
                     }
 

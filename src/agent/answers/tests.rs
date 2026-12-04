@@ -143,8 +143,8 @@ fn the_state_machine_follows_the_events_and_ignores_events_after_done() {
     assert!(app.poll_ask_events());
     assert_eq!(app.agent_answers[0].state, AnswerState::Queued);
 
-    // Nothing came, but a question is open: draw again.
-    assert!(app.poll_ask_events());
+    // Nothing came and the last redraw is new: no redraw.
+    assert!(!app.poll_ask_events());
 
     tx.send(AskEvent::Started).unwrap();
     tx.send(AskEvent::Partial("It is".to_string())).unwrap();
@@ -175,6 +175,58 @@ fn the_state_machine_follows_the_events_and_ignores_events_after_done() {
     assert!(!done.apply(AskEvent::Partial("late".to_string())));
     assert_eq!(done.state, AnswerState::Done);
     assert_eq!(done.text, "It is fine.");
+}
+
+#[test]
+fn an_open_question_redraws_only_every_500_ms_when_no_event_comes() {
+    let mut app = app_with_lines();
+    let (first, tx) = answer(AnswerState::Sent);
+    app.agent_answers.push(first);
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+
+    // The first poll of an open question draws (the heading starts).
+    assert!(app.poll_ask_events_at(at(0)));
+    assert!(!app.poll_ask_events_at(at(50)));
+    assert!(!app.poll_ask_events_at(at(450)));
+    assert!(app.poll_ask_events_at(at(500)), "the elapsed time moves on");
+    assert!(!app.poll_ask_events_at(at(550)));
+
+    // An event draws at once and starts the 500 ms again.
+    tx.send(AskEvent::Started).unwrap();
+    assert!(app.poll_ask_events_at(at(600)));
+    assert!(!app.poll_ask_events_at(at(1050)));
+    assert!(app.poll_ask_events_at(at(1100)));
+
+    // Done: no more redraws.
+    tx.send(AskEvent::Answer("ok".to_string())).unwrap();
+    assert!(app.poll_ask_events_at(at(1150)));
+    assert!(!app.poll_ask_events_at(at(5000)));
+}
+
+#[test]
+fn partial_text_rebuilds_the_box_and_keeps_the_cursor_below() {
+    let mut app = app_with_lines();
+    let (mut first, tx) = answer(AnswerState::Sent);
+    first.anchor.line = Some(10);
+    app.agent_answers.push(first);
+    app.agent_answers_changed();
+    let below = diff_row(&app, 3);
+    app.diff_state.cursor_line = below;
+    let before = app.line_annotations[below].clone();
+    let rows = |app: &App| {
+        app.line_annotations
+            .iter()
+            .filter(|a| matches!(a, AnnotatedLine::AgentAnswerLine { .. }))
+            .count()
+    };
+    let rows_before = rows(&app);
+    assert!(rows_before > 0, "the box is there");
+    tx.send(AskEvent::Partial("one\n\ntwo\n\nthree".to_string()))
+        .unwrap();
+    assert!(app.poll_ask_events());
+    assert!(rows(&app) > rows_before, "the box grew");
+    assert_eq!(app.line_annotations[app.diff_state.cursor_line], before);
 }
 
 #[test]
@@ -231,6 +283,40 @@ fn removing_an_open_question_closes_its_connection() {
     let id = app.agent_answers[0].id.clone();
     assert!(app.remove_agent_answer(&id));
     assert_eq!(closed_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+}
+
+#[test]
+fn dd_on_the_box_of_an_open_question_closes_its_connection() {
+    let bridges = Bridges::new();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    bridges.add(std::process::id(), "vega", "/repo", move |stream| {
+        send(stream, json!({"ok": true, "queued": false}));
+        let mut rest = String::new();
+        let n = BufReader::new(&*stream).read_line(&mut rest).unwrap_or(0);
+        let _ = closed_tx.send(n);
+    });
+    let mut app = app_with_bridges(&bridges);
+    app.diff_state.cursor_line = diff_row(&app, 2);
+    run_command(&mut app, "ask why");
+    poll_until(&mut app, |app| {
+        app.agent_answers[0].state == AnswerState::Sent
+    });
+    let row = app
+        .line_annotations
+        .iter()
+        .position(|a| matches!(a, AnnotatedLine::AgentAnswerLine { row: 1, .. }))
+        .expect("the box is shown after the line");
+    assert_eq!(row, diff_row(&app, 2) + 2, "right after the asked line");
+    app.diff_state.cursor_line = row;
+    assert!(app.delete_comment_at_cursor(), "dd removes the answer");
+    assert!(app.agent_answers.is_empty());
+    assert_eq!(closed_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    assert!(
+        !app.line_annotations
+            .iter()
+            .any(|a| matches!(a, AnnotatedLine::AgentAnswerLine { .. })),
+        "the box is gone"
+    );
 }
 
 #[test]

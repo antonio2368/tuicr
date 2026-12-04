@@ -111,6 +111,11 @@ impl App {
                     })
                 }
             }
+            AnnotatedLine::AgentAnswerLine { answer_idx, .. } => {
+                Some(CommentNavigatorKey::Answer {
+                    answer_idx: *answer_idx,
+                })
+            }
             _ => None,
         }
     }
@@ -226,6 +231,9 @@ impl App {
                     side: target.and_then(|t| t.side),
                     author: Some(comment.author.clone()),
                 })
+            }
+            CommentNavigatorKey::Answer { answer_idx } => {
+                self.agent_answer_navigator_item(answer_idx, target_annotation)
             }
         }
     }
@@ -955,6 +963,10 @@ impl App {
     /// Delete the comment at the current cursor position, if any
     /// Returns true if a comment was deleted
     pub fn delete_comment_at_cursor(&mut self) -> bool {
+        // An answer box: `dd` removes the answer (it is not a comment).
+        if self.remove_agent_answer_at_cursor() {
+            return true;
+        }
         let Some(location) = self.find_comment_at_cursor() else {
             return false;
         };

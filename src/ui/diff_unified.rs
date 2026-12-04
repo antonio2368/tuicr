@@ -9,6 +9,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use crate::agent::answer_box::append_answer_boxes;
 use crate::app::{
     App, DiffSource, ExpandDirection, FocusedPanel, GAP_EXPAND_BATCH, GapId, InputMode, WrapStyle,
 };
@@ -43,7 +44,7 @@ fn unified_row_height(
     })
 }
 
-pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(crate) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focused_panel == FocusedPanel::Diff;
 
     // When the diff is the only pane, drop the frame entirely — including its
@@ -102,6 +103,11 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
 
     let is_review_comment_mode =
         app.input_mode == InputMode::Comment && app.comment_is_review_level;
+
+    // Where the answer boxes from pi go (this fork); the same index as the
+    // annotation builder.
+    let answer_index = app.agent_answer_index(None);
+    let visible = (visible_start, visible_end);
 
     crate::ui::pr_info_panel::append_pr_info_section(
         app,
@@ -306,6 +312,7 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
         }
         let path = file.display_path();
         let is_reviewed = app.session.is_file_reviewed(path);
+        let file_answers = answer_index.file(path);
 
         // The `═══ filename ═══` separator is redundant in single-file
         // view: the status bar and file list already name the file, and
@@ -464,6 +471,18 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
             }
         }
 
+        // Answers from pi about the file as a whole.
+        if let Some(answers) = file_answers {
+            append_answer_boxes(
+                app,
+                answers.file_only(),
+                &mut lines,
+                &mut line_idx,
+                current_line_idx,
+                visible,
+            );
+        }
+
         if file.is_too_large || file.is_binary || file.hunks.is_empty() {
             let indicator = cursor_indicator_spaced(line_idx, current_line_idx);
             lines.push(Line::from(vec![
@@ -511,22 +530,32 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                             if line_idx < visible_start || line_idx >= visible_end {
                                 lines.push(Line::default());
                                 line_idx += 1;
-                                continue;
+                            } else {
+                                let line_search = app
+                                    .search_paint_at(line_idx)
+                                    .map(|needle| (needle, search_style));
+                                render_expanded_context_line(
+                                    &mut lines,
+                                    &mut content_rows,
+                                    &mut line_idx,
+                                    current_line_idx,
+                                    expanded_line,
+                                    &app.theme,
+                                    lw,
+                                    app.relative_line_numbers,
+                                    line_search,
+                                );
                             }
-                            let line_search = app
-                                .search_paint_at(line_idx)
-                                .map(|needle| (needle, search_style));
-                            render_expanded_context_line(
-                                &mut lines,
-                                &mut content_rows,
-                                &mut line_idx,
-                                current_line_idx,
-                                expanded_line,
-                                &app.theme,
-                                lw,
-                                app.relative_line_numbers,
-                                line_search,
-                            );
+                            if let Some(answers) = file_answers {
+                                append_answer_boxes(
+                                    app,
+                                    &answers.at(expanded_line.old_lineno, expanded_line.new_lineno),
+                                    &mut lines,
+                                    &mut line_idx,
+                                    current_line_idx,
+                                    visible,
+                                );
+                            }
                         }
                     }
 
@@ -592,22 +621,32 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                             if line_idx < visible_start || line_idx >= visible_end {
                                 lines.push(Line::default());
                                 line_idx += 1;
-                                continue;
+                            } else {
+                                let line_search = app
+                                    .search_paint_at(line_idx)
+                                    .map(|needle| (needle, search_style));
+                                render_expanded_context_line(
+                                    &mut lines,
+                                    &mut content_rows,
+                                    &mut line_idx,
+                                    current_line_idx,
+                                    expanded_line,
+                                    &app.theme,
+                                    lw,
+                                    app.relative_line_numbers,
+                                    line_search,
+                                );
                             }
-                            let line_search = app
-                                .search_paint_at(line_idx)
-                                .map(|needle| (needle, search_style));
-                            render_expanded_context_line(
-                                &mut lines,
-                                &mut content_rows,
-                                &mut line_idx,
-                                current_line_idx,
-                                expanded_line,
-                                &app.theme,
-                                lw,
-                                app.relative_line_numbers,
-                                line_search,
-                            );
+                            if let Some(answers) = file_answers {
+                                append_answer_boxes(
+                                    app,
+                                    &answers.at(expanded_line.old_lineno, expanded_line.new_lineno),
+                                    &mut lines,
+                                    &mut line_idx,
+                                    current_line_idx,
+                                    visible,
+                                );
+                            }
                         }
                     }
                 }
@@ -1117,6 +1156,19 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                             push_comment_bar(&mut comment_bars, box_top_row, line_range);
                         }
                     }
+
+                    // Answers from pi on this row, after its comments and
+                    // threads.
+                    if let Some(answers) = file_answers {
+                        append_answer_boxes(
+                            app,
+                            &answers.at(diff_line.old_lineno, diff_line.new_lineno),
+                            &mut lines,
+                            &mut line_idx,
+                            current_line_idx,
+                            visible,
+                        );
+                    }
                 }
             }
         }
@@ -1166,6 +1218,16 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                             app.relative_line_numbers,
                             line_search,
                         );
+                        if let Some(answers) = file_answers {
+                            append_answer_boxes(
+                                app,
+                                &answers.at(expanded_line.old_lineno, expanded_line.new_lineno),
+                                &mut lines,
+                                &mut line_idx,
+                                current_line_idx,
+                                visible,
+                            );
+                        }
                     }
                 }
 
@@ -1207,6 +1269,16 @@ pub(super) fn render_unified_diff(frame: &mut Frame, app: &mut App, area: Rect) 
                             app.relative_line_numbers,
                             line_search,
                         );
+                        if let Some(answers) = file_answers {
+                            append_answer_boxes(
+                                app,
+                                &answers.at(expanded_line.old_lineno, expanded_line.new_lineno),
+                                &mut lines,
+                                &mut line_idx,
+                                current_line_idx,
+                                visible,
+                            );
+                        }
                     }
                 }
             }

@@ -128,7 +128,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 }
 
 fn render_main_content(frame: &mut Frame, app: &mut App, area: Rect) {
-    let content_area = if app.input_mode != InputMode::Summary && app.has_inline_commit_selector() {
+    let content_area = if !matches!(app.input_mode, InputMode::Summary | InputMode::Answers)
+        && app.has_inline_commit_selector()
+    {
         let selector_height = (app.review_commits.len() as u16 + 2).min(8); // N items + 2 borders, capped
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -191,6 +193,8 @@ fn render_content_view(frame: &mut Frame, app: &mut App, area: Rect) {
     app.diff_area = Some(area);
     if app.input_mode == InputMode::Summary {
         summary_popup::render_summary(frame, app, area);
+    } else if app.input_mode == InputMode::Answers {
+        crate::agent::answers_view::render_answers(frame, app, area);
     } else {
         render_diff_view(frame, app, area);
     }

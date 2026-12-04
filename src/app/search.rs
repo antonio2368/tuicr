@@ -455,6 +455,7 @@ impl App {
                 Some(Cow::Owned(format!("{} {}", del_content, add_content)))
             }
             AnnotatedLine::RemoteThreadLine { .. }
+            | AnnotatedLine::AgentAnswerLine { .. }
             | AnnotatedLine::Spacing
             | AnnotatedLine::ReviewedBanner { .. } => None,
         }

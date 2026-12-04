@@ -113,6 +113,8 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["summary"], CommandKind::Summary),
     CommandSpec::new(&["theme"], CommandKind::ThemePicker),
     CommandSpec::new(&["ask"], CommandKind::Ask),
+    CommandSpec::new(&["answers"], CommandKind::Answers),
+    CommandSpec::new(&["answers clear"], CommandKind::AnswersClear),
     CommandSpec::new(
         &["comments unresolved"],
         CommandKind::Comments(PrCommentsVisibility::Unresolved),
@@ -184,6 +186,10 @@ enum CommandKind {
     ThemePicker,
     /// `:ask`: open the ask prompt for the cursor place (docs/AGENT_ASK.md).
     Ask,
+    /// `:answers`: the list of the answers from pi.
+    Answers,
+    /// `:answers clear`: remove all answers from pi.
+    AnswersClear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +220,9 @@ pub fn handle_mouse_event(app: &mut App, event: MouseEvent) {
             match app.input_mode {
                 InputMode::Help | InputMode::MessageDetails => handle_help_action(app, action),
                 InputMode::Summary => handle_summary_action(app, action),
+                InputMode::Answers => {
+                    crate::agent::answers_view::handle_answers_action(app, action)
+                }
                 InputMode::ThemePicker => {
                     app.move_theme_picker_selection(if scroll_up { -1 } else { 1 });
                 }
@@ -519,6 +528,9 @@ fn handle_export(app: &mut App) {
 /// review stays out of the clipboard, so a single comment can go straight into
 /// a chat message or an agent prompt.
 fn handle_copy_comment_at_cursor(app: &mut App) {
+    if app.copy_agent_answer_at_cursor() {
+        return;
+    }
     let Some(content) = app
         .comment_content_at_cursor()
         .or_else(|| app.remote_comment_content_at_cursor())
@@ -1024,6 +1036,16 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
         CommandKind::Ask => {
             ask_from_command(app, None);
             CommandAfterDispatch::KeepMode
+        }
+        CommandKind::Answers => {
+            // As `:summary`: leave command mode before opening the list.
+            app.exit_command_mode();
+            app.enter_answers_mode();
+            CommandAfterDispatch::KeepMode
+        }
+        CommandKind::AnswersClear => {
+            app.clear_answers_command();
+            CommandAfterDispatch::ExitCommandMode
         }
         CommandKind::Version => {
             app.set_message(format!("tuicr v{}", env!("CARGO_PKG_VERSION")));
@@ -1891,7 +1913,9 @@ pub fn handle_comment_navigator_action(app: &mut App, action: Action) {
 /// the end (vim `A` / non-vim default) or beginning (vim `i`). Surfaces the
 /// right message when the comment is read-only or absent.
 fn edit_comment_at_cursor(app: &mut App, cursor_at_end: bool) {
-    if app.cursor_on_locked_comment() {
+    if app.agent_answer_idx_at_cursor().is_some() {
+        app.set_message("Answer from pi — read only (Y copies, dd removes)");
+    } else if app.cursor_on_locked_comment() {
         let forge = app.forge_display_name();
         app.set_message(format!(
             "Comment already pushed to {forge} — read only in tuicr"
@@ -2077,6 +2101,9 @@ fn handle_shared_normal_action(app: &mut App, action: Action) {
         Action::EditComment => edit_comment_at_cursor(app, !app.comment_vim_enabled),
         // `A` (vim only) edits with the text cursor at end-of-line.
         Action::EditCommentAtEnd if app.comment_vim_enabled => edit_comment_at_cursor(app, true),
+        // On an answer box `y` copies the answer, not the review.
+        Action::ExportToClipboard
+            if app.focused_panel == FocusedPanel::Diff && app.copy_agent_answer_at_cursor() => {}
         Action::ExportToClipboard => handle_export(app),
         Action::CopyCommentAtCursor => handle_copy_comment_at_cursor(app),
         Action::SearchNext => {

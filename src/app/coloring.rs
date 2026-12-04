@@ -84,6 +84,7 @@ impl AnnotatedLine {
             | Self::LineComment { .. }
             | Self::RemoteThreadLine { .. }
             | Self::ReplyDraft { .. }
+            | Self::AgentAnswerLine { .. }
             | Self::BinaryOrEmpty { .. }
             | Self::Spacing => None,
         }
