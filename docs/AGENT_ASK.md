@@ -175,6 +175,14 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   rebuilds the annotations when a box changes height, and returns true (redraw) when something changed.
   While a question is open the loop redraws each tick.
 - When an answer is done or lost: message `pi vega answered: <question, cut>` / `pi vega: lost (<reason>)`.
+- Code: `src/agent/bridges.rs` (`live_bridges`, `choose` → `Choice::{Bridge, Ambiguous, None}`),
+  `src/agent/ask.rs` (`new_question_id`, `message_text`, `spawn_client` → `(Receiver<AskEvent>, Connection)`),
+  `src/agent/answers.rs` (the model of section 7 and the `App` methods `ask_at_cursor`, `ask_from_visual`,
+  `ask_about`, `poll_ask_events`), `src/agent/ui.rs` (the picker). The modes are `InputMode::AskPrompt`
+  (not a modal: `where` still gives the place; mode name `ask`) and `InputMode::AskBridgePicker` (`ask picker`).
+- The pinned bridge is `App.agent.pinned = Some(Pinned { pid, seq })`, in memory only (a new tuicr starts
+  without a pin). A refusal `{"ok": false, "error"}` is `lost` with the reason `refused: <error>`.
+  The question is cut to 40 characters in the message.
 
 ## 6. The driver
 
@@ -192,6 +200,14 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   {pid, name, cwd}, state: sending | queued | sent | reading | answering | done | lost, text, reason,
   asked_at}`. In memory only; kept across `:e` and reloads; never in the review session, so never exported,
   submitted or saved. (They are not comments: do not put them in `session.files` or `reply_comments`.)
+- The anchor is the last line of the place (`end`) on its side; a place without lines (the file only, a hunk
+  header) has `line: None` and the side `new`. `AgentAnswer::apply` ignores events after `done`/`lost`.
+  `App::remove_agent_answer(id)` / `App::clear_agent_answers()` drop answers; dropping an open question closes
+  its connection (the bridge sees the close). `App::agent_answers_changed()` is the hook for a change of the
+  answers (added, removed, new state or text); phase B1 only sets `agent.answers_dirty`, phase B2 rebuilds the
+  annotations there.
+- Phase B1 (done): sections 5 and the model above. Phase B2: the inline box, the navigator rows, the keys on a
+  box and `:answers` below.
 - **Inline box** after the anchor line (the last line of the place), after the remote threads of that line:
   a heading `🧭 vega · 12:04 · <state>` (no state when done), the question as `> ` lines, then the answer
   rendered as markdown (`ui::markdown::render`, when `render_markdown`; else plain), the text so far with

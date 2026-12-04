@@ -150,6 +150,7 @@ Shown below the file tree when local comments or visible remote PR threads exist
 | `s` | Add an editable `suggestion` block for the focused source line; on a remote review thread, reply with a suggestion for the thread's line |
 | `C` | Add file comment |
 | `<leader>c` | Add review comment |
+| `<leader>a` | Ask a pi session about the line under the cursor (see [Asking pi](#asking-pi)) |
 | `v` / `V` | Enter visual mode for range comments |
 | `dd` | Delete comment or reply draft at cursor |
 | `i` | Edit comment or reply draft at cursor (vim: text cursor at start) |
@@ -197,6 +198,7 @@ from the checkout, never copied.
 | `j` / `k` | Extend selection down / up |
 | `c` / `Enter` | Create comment for selected range |
 | `s` | Create an editable `suggestion` block for selected contiguous source lines |
+| `a` | Ask a pi session about the selected lines (ends visual mode) |
 | `Esc` / `v` / `V` | Cancel selection |
 
 Suggestions copy complete source lines into a fenced `suggestion` block. Edit the
@@ -204,6 +206,21 @@ replacement in the comment box, then save it as usual. A suggestion needs one
 contiguous range on one diff side; partial mouse selections still copy complete lines.
 When Markdown rendering is enabled, its body uses the reviewed file's syntax;
 an explicit language fence continues to use that declared language.
+
+## Asking pi
+
+Unix only. `<leader>a` (diff focus), `a` in visual mode and `:ask` ask a running pi
+session (with the nvtour bridge) about the diff line under the cursor or the
+selection. The place is taken when you press the key. The command line then shows
+`ask vega: ` (the name of the pi session): type the question, `Enter` sends it,
+`Esc` or an empty question cancels. `:ask <question>` sends at once.
+
+tuicr chooses the pi session in this order: the session that last ran `tuicr where`
+or the one you picked last (the later of the two); the only one that runs; the one
+whose working directory contains the file, the longest one. Otherwise a picker
+lists the sessions (`vega  ~/projects/x`): `j`/`k` move, `Enter` asks that session
+and remembers it, `Esc` cancels. The message bar says when pi answered
+(`pi vega answered: …`) or when the question was lost. See `docs/AGENT_ASK.md`.
 
 ## Comment mode
 
@@ -253,6 +270,8 @@ In command mode,
 | `:diff` | Toggle diff view (unified / side-by-side) |
 | `:theme` | Open the runtime theme picker (live preview; `/` filters, `Enter` applies and saves, `Esc` reverts) |
 | `:theme <name>` | Apply and save `<name>` directly, without opening the picker |
+| `:ask` | Ask a pi session about the cursor line: open the `ask vega: ` prompt (Unix only) |
+| `:ask <question>` | Ask a pi session about the cursor line at once |
 | `:focus` (`:f`) | Toggle single-file view |
 | `:stage` | Stage reviewed files (unstaged diffs only) |
 | `:vim` (`:set vim!`) / `:novim` (`:set novim`) / `:set vim` | Toggle / disable / enable vim modal editing in the comment box (overrides `comment_vim`) |

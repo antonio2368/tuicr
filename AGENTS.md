@@ -15,11 +15,15 @@ tuicr is a Rust terminal UI application and library for code reviews. Here's the
 src/
 ├── lib.rs               # Public crate surface: ReviewStore, session/comment types, core modules
 ├── main.rs              # Entry point, event loop, action dispatch
-├── agent/               # Local fork feature (docs/AGENT_ASK.md), Unix only: `tuicr where`/`attach`
-│   ├── mod.rs           # AgentState (tuicr ID, driver + seq counter) on App, Agent hooks, run_cli
+├── agent/               # Local fork feature (docs/AGENT_ASK.md), Unix only: `tuicr where`/`attach`, the ask (`<leader>a`)
+│   ├── mod.rs           # AgentState (tuicr ID, driver/pinned + seq counter, pending ask) on App, Agent hooks, run_cli
 │   ├── place.rs         # place(&App) -> Option<Place>, Identity, readable_text() (also for the ask)
 │   ├── registry.rs      # Base/bridge dirs, BIRDS names (O_EXCL claim), <pid>.json registry, pins
 │   ├── server.rs        # UnixListener thread: ping/where over the published Snapshot, driver channel
+│   ├── bridges.rs       # Live pi bridges (<bridge dir>/*.json) and the bridge choice for an ask
+│   ├── ask.rs           # Question ID, ask message text, client thread (mpsc events, closable Connection)
+│   ├── answers.rs       # AgentAnswer/AnswerState model, PendingAsk, App ask/prompt/picker/poll methods
+│   ├── ui.rs            # Bridge picker modal (InputMode::AskBridgePicker)
 │   ├── runtime.rs       # Agent: start/poll/publish/shutdown, panic-hook cleanup
 │   ├── cli.rs           # Instance choice and the `where`/`attach` commands (exit codes 0/2/3/4/5)
 │   └── stub.rs          # No-op Agent for non-Unix targets
@@ -200,6 +204,7 @@ Repository-managed agent integrations:
 - `CommitSelect` - selecting commits to review
 - `VisualSelect` - visual mode for range comments and fenced suggestions
 - `ThemePicker` - runtime `:theme` picker (`src/app/theme_picker.rs`, `src/ui/theme_picker.rs`): `j`/`k` live-previews a theme by reassigning `App::theme` (cheap, no extra invalidation — every renderer reads `&app.theme` per frame); `/` opens a filter draft (same shape as the file tree's `i`/`e`/`/` prompts, committed on `Enter`, discarded on `Esc` without touching the applied filter); `Enter` on the picker keeps the preview for the session — like every other `:set`/`:vim`/`:wrap` toggle it never writes `config.toml`; `Esc` on the picker reverts to a `Theme` snapshot taken on entry (`Theme` has a manual `Clone` impl since its `OnceLock` syntax-highlighter cache isn't `Clone`) `:theme <name>` applies directly without opening the picker.
+- `AskPrompt` / `AskBridgePicker` - the ask to pi of this fork (`docs/AGENT_ASK.md`): the `ask vega: ` one-line prompt (keys like `Search`) and the picker of the pi session. The answers are `App::agent_answers` (`src/agent/answers.rs`), in memory only, never in `ReviewSession`
 
 **ReviewSession** (`src/model/review.rs`):
 
