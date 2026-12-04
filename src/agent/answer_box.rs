@@ -18,22 +18,19 @@ use std::path::Path;
 use chrono::{DateTime, Local};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
-use super::answers::{AgentAnswer, AnswerState, Placement, cut};
+use super::answers::{AgentAnswer, AnswerState, Placement};
 use super::place;
-use crate::app::{AnnotatedLine, App};
+use crate::app::{AnnotatedLine, App, GapId};
 use crate::model::LineSide;
 use crate::theme::Theme;
+use crate::ui::comment_panel::{self, BORDER_PREFIX, BORDER_PREFIX_WIDTH};
 use crate::ui::styles;
 
 /// The compass of the answers (the box heading and the navigator rows).
 pub const ANSWER_ICON: &str = "🧭";
 
-/// The content prefix of a box row: 4 pad cells, `│`, 2 spaces (as the
-/// comment boxes, so the right-border painter closes it).
-const BORDER_PREFIX: &str = "    │  ";
-const BORDER_PREFIX_WIDTH: usize = 7;
 const TOP_PREFIX: &str = "    ╭── ";
 const TOP_PREFIX_WIDTH: usize = 8;
 
@@ -69,64 +66,6 @@ pub fn heading_text(answer: &AgentAnswer, now: DateTime<Local>) -> String {
         }
     }
     text
-}
-
-/// `text` cut to `max` cells, with `…` when it was longer.
-fn fit(text: &str, max: usize) -> String {
-    if text.width() <= max {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for c in text.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w + 1 > max {
-            break;
-        }
-        used += w;
-        out.push(c);
-    }
-    out.push('…');
-    out
-}
-
-/// Word wrap of one line to `width` cells; a word wider than `width` is cut.
-pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    let mut row_width = 0;
-    for word in text.split(' ') {
-        let word_width = word.width();
-        let needed = if row.is_empty() {
-            word_width
-        } else {
-            row_width + 1 + word_width
-        };
-        if needed <= width {
-            if !row.is_empty() {
-                row.push(' ');
-            }
-            row.push_str(word);
-            row_width = needed;
-            continue;
-        }
-        if !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
-            row_width = 0;
-        }
-        for c in word.chars() {
-            let w = c.width().unwrap_or(0);
-            if row_width + w > width && !row.is_empty() {
-                rows.push(std::mem::take(&mut row));
-                row_width = 0;
-            }
-            row.push(c);
-            row_width += w;
-        }
-    }
-    rows.push(row);
-    rows
 }
 
 fn line_width(line: &Line<'_>) -> usize {
@@ -166,7 +105,7 @@ fn heading_row(
     }
     .add_modifier(Modifier::BOLD);
     let room = width.saturating_sub(TOP_PREFIX_WIDTH + ANSWER_ICON.width() + 3);
-    let heading = fit(&heading_text(answer, now), room);
+    let heading = comment_panel::truncate_to_width(&heading_text(answer, now), room);
     let used = TOP_PREFIX_WIDTH + ANSWER_ICON.width() + 1 + heading.width() + 1;
     let fill = width.saturating_sub(used + 1).min(20);
     Line::from(vec![
@@ -176,8 +115,10 @@ fn heading_row(
     ])
 }
 
-/// The rows after the heading: the question, the answer so far, the
-/// bottom border. They do not depend on the time.
+/// The rows after the heading: the question, the answer so far (as the
+/// body of a comment box), the bottom border. They do not depend on the
+/// time. Every row starts with the comment-box prefix, so the right-border
+/// painter closes it.
 fn body_rows(
     theme: &Theme,
     answer: &AgentAnswer,
@@ -185,52 +126,50 @@ fn body_rows(
     render_markdown: bool,
 ) -> Vec<Line<'static>> {
     let border = border_style(theme);
+    let prefix = || Span::styled(BORDER_PREFIX, border);
+    let dim = styles::dim_style(theme);
     let question_style = Style::default()
         .fg(theme.fg_secondary)
         .add_modifier(Modifier::ITALIC);
-    let body_style = Style::default().fg(theme.fg_primary);
-    // One spare cell so an exact fit never wraps (as the comment boxes).
-    let content_width = width.saturating_sub(BORDER_PREFIX_WIDTH + 2).max(1);
+    let content_width = comment_panel::comment_content_width(width).max(1);
 
-    let mut out = Vec::new();
     // The question, as a quote.
-    for row in wrap_words(answer.question.trim(), content_width.saturating_sub(2)) {
-        out.push(Line::from(vec![
-            Span::styled(BORDER_PREFIX, border),
-            Span::styled(format!("> {row}"), question_style),
-        ]));
-    }
+    let mut out: Vec<Line<'static>> =
+        comment_panel::wrap_segments(answer.question.trim(), content_width.saturating_sub(2))
+            .into_iter()
+            .map(|row| {
+                Line::from(vec![
+                    prefix(),
+                    Span::styled(format!("> {row}"), question_style),
+                ])
+            })
+            .collect();
 
     // The answer so far.
-    let open = answer.state.is_open();
     let text = answer.text.trim_end();
-    let mut body: Vec<Line<'static>> = if text.is_empty() {
-        Vec::new()
-    } else if render_markdown {
-        crate::ui::markdown::render(text, content_width, theme, body_style)
-    } else {
-        text.split('\n')
-            .flat_map(|line| wrap_words(line, content_width))
-            .map(|row| Line::from(Span::styled(row, body_style)))
-            .collect()
-    };
-    if open {
-        // ` …` after the text while it still comes.
-        let dots = Span::styled(" …", styles::dim_style(theme));
-        match body.last_mut() {
-            Some(last) if line_width(last) + 2 <= content_width => last.spans.push(dots),
-            _ => body.push(Line::from(Span::styled("…", styles::dim_style(theme)))),
-        }
-    } else if body.is_empty() && answer.state != AnswerState::Lost {
-        body.push(Line::from(Span::styled(
-            "(empty answer)",
-            styles::dim_style(theme),
-        )));
+    if !text.is_empty() {
+        out.extend(comment_panel::markdown_body_lines(
+            theme,
+            text,
+            content_width,
+            border,
+            render_markdown,
+            None,
+        ));
     }
-    for line in body {
-        let mut spans = vec![Span::styled(BORDER_PREFIX, border)];
-        spans.extend(line.spans);
-        out.push(Line::from(spans));
+    if answer.state.is_open() {
+        // ` …` after the text while it still comes.
+        match out.last_mut().filter(|_| !text.is_empty()) {
+            Some(last) if line_width(last) + 2 <= BORDER_PREFIX_WIDTH + content_width => {
+                last.spans.push(Span::styled(" …", dim));
+            }
+            _ => out.push(Line::from(vec![prefix(), Span::styled("…", dim)])),
+        }
+    } else if text.is_empty() && answer.state != AnswerState::Lost {
+        out.push(Line::from(vec![
+            prefix(),
+            Span::styled("(empty answer)", dim),
+        ]));
     }
 
     out.push(Line::from(Span::styled(
@@ -332,6 +271,12 @@ impl FileAnswers {
             .flatten()
             .map(|(_, rows)| rows)
             .sum()
+    }
+
+    /// The boxes after expanded context line `ctx_idx` of `gap_id`.
+    pub fn at_expanded(&self, app: &App, gap_id: &GapId, ctx_idx: usize) -> Vec<(usize, usize)> {
+        app.get_expanded_line(gap_id, ctx_idx)
+            .map_or_else(Vec::new, |line| self.at(line.old_lineno, line.new_lineno))
     }
 
     /// The boxes of the answers that have no line (after the file comments).
@@ -465,7 +410,7 @@ impl App {
 
     /// For `rebuild_annotations`: set the [`Placement`] of each answer in
     /// the diff that is being built, record the answer IDs (see
-    /// [`App::rebuild_for_answers`]) and return the index.
+    /// [`App::agent_answers_changed`]) and return the index.
     pub(crate) fn prepare_answer_index(&mut self) -> AnswerIndex {
         let target = place::target_key(self);
         let placements: Vec<Placement> = self
@@ -514,12 +459,14 @@ impl App {
         boxes
     }
 
-    /// Rebuild the annotations after the answers changed, when an answer
-    /// was added or removed, or a rendered box changed its height (a box
-    /// that is not rendered never rebuilds). The cursor, the top of the
-    /// view and a visual selection stay on the same logical rows, so a box
-    /// that grows above the cursor does not move it to another line.
-    pub(crate) fn rebuild_for_answers(&mut self) {
+    /// The hook for a change of the answers (added, removed, a new state or
+    /// text): rebuild the annotations when an answer was added or removed,
+    /// or a rendered box changed its height (a change inside a box is only
+    /// drawn again, and a box that is not rendered never rebuilds). The
+    /// cursor, the top of the view and a visual selection stay on the same
+    /// logical rows, so a box that grows above the cursor does not move it
+    /// to another line.
+    pub fn agent_answers_changed(&mut self) {
         let same_answers = self
             .agent_answers
             .iter()
@@ -643,7 +590,7 @@ impl App {
             return false;
         };
         let id = answer.id.clone();
-        let label = cut(&answer.question, 40);
+        let label = answer.short_question();
         if self.remove_agent_answer(&id) {
             self.set_message(format!("Answer removed: {label}"));
         }
@@ -679,7 +626,7 @@ impl App {
         Some(crate::app::CommentNavigatorItem {
             key: crate::app::CommentNavigatorKey::Answer { answer_idx },
             kind: crate::app::CommentNavigatorKind::Answer {
-                question: cut(&answer.question, 40),
+                question: answer.short_question(),
             },
             target_annotation,
             path: Some(answer.anchor.path.clone()),

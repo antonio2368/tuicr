@@ -90,29 +90,11 @@ pub fn choose_instance(
         [only] => return Ok(only.clone()),
         _ => {}
     }
-    // The length (in components) of the longest path of `entry` that
-    // contains `cwd`.
-    let containing = |entry: &RegistryEntry| {
-        [&entry.repo_root, &entry.cwd]
-            .into_iter()
-            .filter(|path| !path.is_empty())
-            .map(Path::new)
-            .filter(|path| cwd.starts_with(path))
-            .map(|path| path.components().count())
-            .max()
-    };
-    let scored: Vec<(usize, &RegistryEntry)> = live
-        .iter()
-        .filter_map(|entry| containing(entry).map(|len| (len, entry)))
-        .collect();
-    let Some(best) = scored.iter().map(|(len, _)| *len).max() else {
-        return Err(ChoiceError::Ambiguous(live.to_vec()));
-    };
-    let mut winners = scored.iter().filter(|(len, _)| *len == best);
-    match (winners.next(), winners.next()) {
-        (Some((_, entry)), None) => Ok((*entry).clone()),
-        _ => Err(ChoiceError::Ambiguous(live.to_vec())),
-    }
+    super::deepest_containing(live, cwd, |entry| {
+        [entry.repo_root.as_str(), entry.cwd.as_str()]
+    })
+    .cloned()
+    .ok_or_else(|| ChoiceError::Ambiguous(live.to_vec()))
 }
 
 /// [`choose_instance`] over the registry in `base`.
@@ -435,7 +417,7 @@ mod tests {
         // A killed tuicr left its files, and its pid now belongs to a live
         // process (ours): the socket refuses, so no tuicr runs.
         let pid = std::process::id();
-        drop(std::os::unix::net::UnixListener::bind(registry::socket_path(base, pid)).unwrap());
+        registry::dead_socket_file(&registry::socket_path(base, pid));
         registry::write_registry(base, &entry(pid, "dunlin", "/w", "")).unwrap();
         let out = run_where(base, None, false, None, Path::new("/w"));
         assert_eq!(out.code, 4, "{out:?}");

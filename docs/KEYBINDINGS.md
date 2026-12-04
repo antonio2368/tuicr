@@ -308,6 +308,9 @@ the list.
 |-----|--------|
 | `j` / `k` | Select the next / previous answer |
 | `g` / `G` | Select the first / last answer |
+| `Ctrl-d` / `Ctrl-u` | Scroll half a page down / up |
+| `Ctrl-f` / `Ctrl-b` / `PageDown` / `PageUp` | Scroll a page down / up |
+| Mouse wheel | Scroll the list |
 | `Enter` | Jump to the box in the diff (`answer not shown in the diff: …` when it is not there, `answer not shown, the diff changed: …` when the target or the line changed) |
 | `d` | Remove the selected answer |
 | `Esc` / `q` | Close the list |

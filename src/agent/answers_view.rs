@@ -13,10 +13,11 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
-use super::answer_box::{ANSWER_ICON, heading_text, wrap_words};
+use super::answer_box::{ANSWER_ICON, heading_text};
 use super::answers::{AgentAnswer, Placement};
 use crate::app::{App, InputMode};
 use crate::input::Action;
+use crate::ui::comment_panel::wrap_segments;
 use crate::ui::styles;
 
 /// The lines of the answer that the list shows.
@@ -31,6 +32,10 @@ pub struct AnswersViewState {
     /// `[start, end)` lines of each answer at the last draw.
     pub ranges: Vec<(usize, usize)>,
     pub total_lines: usize,
+    /// The selection moved (or the list opened): the next draw scrolls it
+    /// into view. A scroll by the wheel or a page key leaves it unset, so
+    /// the draw does not scroll back.
+    pub follow_selection: bool,
 }
 
 /// A list line and the answer it belongs to.
@@ -82,7 +87,7 @@ pub fn list_lines(app: &App, width: usize) -> (Vec<ListLine>, Vec<(usize, usize)
             ));
         }
         lines.push((Line::from(place), Some(idx)));
-        for row in wrap_words(answer.question.trim(), body_width.saturating_sub(2)) {
+        for row in wrap_segments(answer.question.trim(), body_width.saturating_sub(2)) {
             lines.push((
                 Line::from(Span::styled(
                     format!("   > {row}"),
@@ -93,12 +98,12 @@ pub fn list_lines(app: &App, width: usize) -> (Vec<ListLine>, Vec<(usize, usize)
                 Some(idx),
             ));
         }
-        let text: Vec<String> = answer
+        let text: Vec<&str> = answer
             .text
             .trim()
             .split('\n')
             .filter(|line| !line.trim().is_empty())
-            .flat_map(|line| wrap_words(line, body_width))
+            .flat_map(|line| wrap_segments(line, body_width))
             .collect();
         for row in text.iter().take(ANSWER_PREVIEW_LINES) {
             lines.push((Line::from(format!("   {row}")), Some(idx)));
@@ -152,7 +157,12 @@ pub fn render_answers(frame: &mut Frame, app: &mut App, area: Rect) {
     view.total_lines = lines.len();
     view.ranges = ranges;
     view.selected = view.selected.min(view.ranges.len().saturating_sub(1));
-    app.ensure_answer_selection_visible();
+    view.scroll_offset = view
+        .scroll_offset
+        .min(view.total_lines.saturating_sub(view.viewport_height));
+    if std::mem::take(&mut view.follow_selection) {
+        app.ensure_answer_selection_visible();
+    }
 
     let view = &app.agent.answers_view;
     let selected = view.selected;
@@ -183,6 +193,7 @@ impl App {
         view.selected = 0;
         view.scroll_offset = 0;
         view.ranges.clear();
+        view.follow_selection = true;
     }
 
     pub fn exit_answers_mode(&mut self) {
@@ -198,7 +209,34 @@ impl App {
             .selected
             .saturating_add_signed(delta)
             .min(count.saturating_sub(1));
+        view.follow_selection = true;
         self.ensure_answer_selection_visible();
+    }
+
+    /// The wheel and the page keys: scroll the list by `delta` lines. When
+    /// the selected answer leaves the view, the first answer in the view is
+    /// selected (the last one when scrolling up).
+    pub fn answers_scroll(&mut self, delta: isize) {
+        let view = &mut self.agent.answers_view;
+        let max = view.total_lines.saturating_sub(view.viewport_height);
+        view.scroll_offset = view.scroll_offset.saturating_add_signed(delta).min(max);
+        let (top, bottom) = (
+            view.scroll_offset,
+            view.scroll_offset + view.viewport_height,
+        );
+        let in_view = |&(start, end): &(usize, usize)| end > top && start < bottom;
+        if view.ranges.get(view.selected).is_some_and(in_view) {
+            return;
+        }
+        let mut visible = view.ranges.iter().enumerate().filter(|(_, r)| in_view(r));
+        let pick = if delta >= 0 {
+            visible.next()
+        } else {
+            visible.next_back()
+        };
+        if let Some((idx, _)) = pick {
+            view.selected = idx;
+        }
     }
 
     fn ensure_answer_selection_visible(&mut self) {
@@ -279,6 +317,12 @@ pub fn handle_answers_action(app: &mut App, action: Action) {
     match action {
         Action::CursorDown(n) => app.answers_select(n as isize),
         Action::CursorUp(n) => app.answers_select(-(n as isize)),
+        Action::HalfPageDown => app.answers_scroll(half_page(app)),
+        Action::HalfPageUp => app.answers_scroll(-half_page(app)),
+        Action::PageDown => app.answers_scroll(page(app)),
+        Action::PageUp => app.answers_scroll(-page(app)),
+        Action::MouseScrollDown(n) => app.answers_scroll(n as isize),
+        Action::MouseScrollUp(n) => app.answers_scroll(-(n as isize)),
         Action::GoToTop => app.answers_select(isize::MIN),
         Action::GoToBottom => app.answers_select(isize::MAX),
         Action::SubmitInput => app.answers_jump_selected(),
@@ -287,4 +331,12 @@ pub fn handle_answers_action(app: &mut App, action: Action) {
         Action::Quit => app.should_quit = true,
         _ => {}
     }
+}
+
+fn page(app: &App) -> isize {
+    app.agent.answers_view.viewport_height.max(1) as isize
+}
+
+fn half_page(app: &App) -> isize {
+    (page(app) / 2).max(1)
 }

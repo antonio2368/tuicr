@@ -521,7 +521,8 @@ fn target_texts() {
         "bcd2345678".to_string(),
         "def5678901".to_string(),
     ]);
-    assert_eq!(target_text(&app), "commits abc1234..def5678");
+    // The oldest commit is in the range: `A^..B`, not `A..B`.
+    assert_eq!(target_text(&app), "commits abc1234^..def5678");
     app.diff_state.cursor_line = diff_row(&app, 0);
     let source = super::place(&app).expect("a place").source;
     assert_eq!(source.kind, "commits");
@@ -563,4 +564,106 @@ fn a_pr_without_a_local_checkout_names_no_root() {
     );
     assert!(!text.contains("forge:"), "{text}");
     assert!(!text.contains("/home/u/elsewhere"), "{text}");
+}
+
+fn commit(id: &str) -> crate::vcs::traits::CommitInfo {
+    crate::vcs::traits::CommitInfo {
+        id: id.to_string(),
+        short_id: id[..7].to_string(),
+        branch_name: None,
+        summary: String::new(),
+        body: None,
+        author: String::new(),
+        time: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn the_readable_text_names_the_selected_commits() {
+    let mut app = app_with_lines();
+    app.diff_source = DiffSource::CommitRange(vec![
+        "abc1234567".to_string(),
+        "bcd2345678".to_string(),
+        "def5678901".to_string(),
+    ]);
+    // The selector lists the newest first.
+    app.review_commits = vec![
+        commit("def5678901"),
+        commit("bcd2345678"),
+        commit("abc1234567"),
+    ];
+    app.commit_selection_range = Some((0, 2));
+    let text = |app: &App| {
+        readable_text(
+            &Identity::new(app, "dunlin", 1, Path::new("/"), String::new()),
+            None,
+            "normal",
+        )
+    };
+    // The whole range: nothing more.
+    assert!(
+        text(&app).starts_with("tuicr dunlin · /repo · commits abc1234^..def5678\n"),
+        "{}",
+        text(&app)
+    );
+    app.commit_selection_range = Some((0, 1));
+    assert!(
+        text(&app).starts_with(
+            "tuicr dunlin · /repo · commits abc1234^..def5678 (selected commits bcd2345^..def5678)\n"
+        ),
+        "{}",
+        text(&app)
+    );
+    app.commit_selection_range = Some((2, 2));
+    assert!(
+        text(&app).contains("(selected commit abc1234)"),
+        "{}",
+        text(&app)
+    );
+
+    // A PR subset.
+    app.diff_source = pr_source("1a2b3c4d5e6f");
+    app.pr_commits = ["c3c3c3c3c3", "b2b2b2b2b2", "a1a1a1a1a1"]
+        .iter()
+        .map(|oid| crate::forge::traits::PullRequestCommit {
+            oid: oid.to_string(),
+            short_oid: oid[..7].to_string(),
+            summary: String::new(),
+            body: None,
+            author: String::new(),
+            timestamp: None,
+        })
+        .collect();
+    app.commit_selection_range = Some((1, 1));
+    assert!(
+        text(&app)
+            .contains("PR gh:o/r/pr/12 (head 1a2b3c4, base 9f8e7d6; selected commit b2b2b2b)"),
+        "{}",
+        text(&app)
+    );
+}
+
+#[test]
+fn a_long_hunk_is_sent_around_the_place() {
+    let mut app = app_with_lines();
+    let lines: Vec<DiffLine> = (1..=1000)
+        .map(|n| line(LineOrigin::Context, &format!("line {n}"), Some(n), Some(n)))
+        .collect();
+    app.diff_files[0].hunks[0].lines = lines;
+    app.rebuild_annotations();
+    app.diff_state.cursor_line = diff_row(&app, 699);
+    let hunk = place(&app).expect("a place").hunk.expect("a hunk");
+    let text: Vec<&str> = hunk.text.lines().collect();
+    assert_eq!(text.len(), MAX_HUNK_LINES + 2, "the window and two notes");
+    assert_eq!(text[0], "… 549 earlier lines");
+    assert_eq!(text[1], " line 550");
+    assert!(text.contains(&" line 700"));
+    assert_eq!(text[MAX_HUNK_LINES], " line 849");
+    assert_eq!(text[MAX_HUNK_LINES + 1], "… 151 more lines");
+
+    // Near the start: the first lines, as before.
+    app.diff_state.cursor_line = diff_row(&app, 3);
+    let hunk = place(&app).expect("a place").hunk.expect("a hunk");
+    assert!(hunk.text.starts_with(" line 1\n"));
+    assert!(hunk.text.ends_with("… 700 more lines"));
 }

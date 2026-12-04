@@ -432,6 +432,22 @@ pub fn write_pin(base: &Path, cwd: &Path, pid: u32) -> io::Result<()> {
     write_atomic(&path, format!("{pid}\n").as_bytes())
 }
 
+/// A socket file at `path` that refuses connects (a program that was
+/// killed). A child that another test forks keeps a copy of the listener
+/// until its exec, so wait until the connect is refused.
+#[cfg(test)]
+pub(crate) fn dead_socket_file(path: &Path) {
+    drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while probe_socket(path) != SocketState::Dead {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the socket stays live"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,7 +476,7 @@ mod tests {
 
     /// A socket file of `pid` in `base` that refuses connects.
     fn dead_socket(base: &Path, pid: u32) {
-        drop(listen(base, pid));
+        dead_socket_file(&socket_path(base, pid));
     }
 
     #[test]
@@ -662,7 +678,10 @@ mod tests {
         let listener = listen(&base, 1);
         assert_eq!(probe_socket(&socket_path(&base, 1)), SocketState::Live);
         drop(listener);
-        assert_eq!(probe_socket(&socket_path(&base, 1)), SocketState::Dead);
+        // As `dead_socket_file`: a forked child may hold the listener for
+        // a moment.
+        dead_socket(&base, 3);
+        assert_eq!(probe_socket(&socket_path(&base, 3)), SocketState::Dead);
         assert_eq!(probe_socket(&socket_path(&base, 2)), SocketState::Dead);
         let long = base.join("x".repeat(200));
         assert_eq!(probe_socket(&long), SocketState::Unknown);

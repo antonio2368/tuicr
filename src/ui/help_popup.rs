@@ -985,7 +985,9 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 "  :answers  ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("List the answers from pi (j/k, Enter jump, d remove); :answers clear"),
+            Span::raw(
+                "List the answers from pi (j/k, Ctrl-d/u and wheel scroll, Enter jump, d remove); :answers clear",
+            ),
         ]),
         Line::from(vec![
             Span::styled(

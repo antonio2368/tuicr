@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::app::{
-    AnnotatedLine, App, DiffSource, DiffViewMode, FileTreeItem, FocusedPanel, GapId, InputMode,
+    AnnotatedLine, App, DiffSource, DiffViewMode, FileTreeItem, FocusedPanel, InputMode,
     STAGED_SELECTION_ID, UNSTAGED_SELECTION_ID,
 };
 use crate::model::{DiffFile, DiffLine, FileStatus, LineOrigin, LineSide};
@@ -155,15 +155,54 @@ impl Identity {
     }
 }
 
-/// More about the target: `(head 1a2b3c4, base 9f8e7d6)` in PR mode.
+/// More about the target: the PR head and base, and the selected commits
+/// when they are a part of the target, for example
+/// `(head 1a2b3c4, base 9f8e7d6; selected commit 5e6f7a8)`.
 fn target_detail(app: &App) -> String {
-    match &app.diff_source {
-        DiffSource::PullRequest(pr) => format!(
-            "(head {}, base {})",
+    let mut parts = Vec::new();
+    if let DiffSource::PullRequest(pr) = &app.diff_source {
+        parts.push(format!(
+            "head {}, base {}",
             short_sha(&pr.key.head_sha),
             short_sha(&pr.base_sha)
-        ),
-        _ => String::new(),
+        ));
+    }
+    match selected_subset(app) {
+        Some(ids) if ids.is_empty() => parts.push("working tree only".to_string()),
+        Some(ids) => {
+            let oldest_first: Vec<String> = ids.into_iter().rev().collect();
+            parts.push(format!("selected {}", commits_text(&oldest_first)));
+        }
+        None => {}
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("({})", parts.join("; "))
+    }
+}
+
+/// The selected commits (newest first) when the selection is a strict part
+/// of the target's commits: a subset of a commit range (empty when only the
+/// working-tree rows are picked) or of a PR.
+fn selected_subset(app: &App) -> Option<Vec<String>> {
+    let (start, end) = app.commit_selection_range?;
+    match &app.diff_source {
+        DiffSource::CommitRange(ids) | DiffSource::StagedUnstagedAndCommits(ids) => {
+            let picked: Vec<String> = (start..=end)
+                .filter_map(|i| app.review_commits.get(i))
+                .filter(|c| c.id != STAGED_SELECTION_ID && c.id != UNSTAGED_SELECTION_ID)
+                .map(|c| c.id.clone())
+                .collect();
+            (picked.len() < ids.len()).then_some(picked)
+        }
+        DiffSource::PullRequest(_) => (start > 0 || end + 1 < app.pr_commits.len()).then(|| {
+            (start..=end)
+                .filter_map(|i| app.pr_commits.get(i))
+                .map(|c| c.oid.clone())
+                .collect()
+        }),
+        _ => None,
     }
 }
 
@@ -222,12 +261,13 @@ fn commits_text(ids: &[String]) -> String {
     match short.as_slice() {
         [] => "no commits".to_string(),
         [one] => format!("commit {one}"),
-        [first, .., last] => format!("commits {first}..{last}"),
+        // `A^..B`: the oldest commit is in the range (as in git).
+        [first, .., last] => format!("commits {first}^..{last}"),
     }
 }
 
 /// A short text for the review target: `unstaged changes`,
-/// `commits abc1234..def5678`, `PR gh:owner/repo/pr/12`, ...
+/// `commits abc1234^..def5678`, `PR gh:owner/repo/pr/12`, ...
 pub fn target_text(app: &App) -> String {
     if app.input_mode == InputMode::CommitSelect && app.diff_files.is_empty() {
         return "target selector".to_string();
@@ -331,16 +371,30 @@ fn more_lines_text(count: usize) -> String {
     }
 }
 
-fn hunk_of(file: &DiffFile, hunk_idx: usize) -> Option<PlaceHunk> {
+/// The hunk `hunk_idx` of `file`: at most [`MAX_HUNK_LINES`] lines around
+/// `focus` (a line of the hunk; the start of the hunk when `None`).
+fn hunk_of(file: &DiffFile, hunk_idx: usize, focus: Option<&DiffLine>) -> Option<PlaceHunk> {
     let hunk = file.hunks.get(hunk_idx)?;
-    let mut text: Vec<String> = hunk
-        .lines
-        .iter()
-        .take(MAX_HUNK_LINES)
-        .map(|line| format!("{}{}", origin_prefix(line.origin), line.source_content()))
-        .collect();
-    if hunk.lines.len() > MAX_HUNK_LINES {
-        text.push(more_lines_text(hunk.lines.len() - MAX_HUNK_LINES));
+    let len = hunk.lines.len();
+    let at = focus
+        .and_then(|focus| hunk.lines.iter().position(|l| std::ptr::eq(l, focus)))
+        .unwrap_or(0);
+    let start = at
+        .saturating_sub(MAX_HUNK_LINES / 2)
+        .min(len.saturating_sub(MAX_HUNK_LINES));
+    let end = (start + MAX_HUNK_LINES).min(len);
+    let mut text = Vec::new();
+    if start > 0 {
+        let s = if start == 1 { "" } else { "s" };
+        text.push(format!("… {start} earlier line{s}"));
+    }
+    text.extend(
+        hunk.lines[start..end]
+            .iter()
+            .map(|line| format!("{}{}", origin_prefix(line.origin), line.source_content())),
+    );
+    if end < len {
+        text.push(more_lines_text(len - end));
     }
     Some(PlaceHunk {
         header: hunk.header.clone(),
@@ -354,16 +408,6 @@ struct Row<'a> {
     /// `None` for an expanded context line (outside every hunk).
     hunk_idx: Option<usize>,
     line: &'a DiffLine,
-}
-
-fn expanded_line<'a>(app: &'a App, gap_id: &GapId, idx: usize) -> Option<&'a DiffLine> {
-    let top = app.expanded_top.get(gap_id);
-    let top_len = top.map_or(0, Vec::len);
-    if idx < top_len {
-        top?.get(idx)
-    } else {
-        app.expanded_bottom.get(gap_id)?.get(idx - top_len)
-    }
 }
 
 /// The source line of annotation `idx`. In side-by-side view `side` picks
@@ -418,7 +462,7 @@ fn row_at(app: &App, idx: usize, side: LineSide, strict: bool) -> Option<Row<'_>
         AnnotatedLine::ExpandedContext { gap_id, line_idx } => Some(Row {
             file_idx: gap_id.file_idx,
             hunk_idx: None,
-            line: expanded_line(app, gap_id, *line_idx)?,
+            line: app.get_expanded_line(gap_id, *line_idx)?,
         }),
         _ => None,
     }
@@ -464,13 +508,7 @@ fn lines_in_range(
 }
 
 fn source(app: &App) -> PlaceSource {
-    let selected: Option<Vec<String>> = app.commit_selection_range.map(|(start, end)| {
-        (start..=end)
-            .filter_map(|i| app.review_commits.get(i))
-            .filter(|c| c.id != STAGED_SELECTION_ID && c.id != UNSTAGED_SELECTION_ID)
-            .map(|c| c.id.clone())
-            .collect()
-    });
+    let selected = selected_subset(app);
     let newest_first = |ids: &[String]| ids.iter().rev().cloned().collect::<Vec<_>>();
     match &app.diff_source {
         DiffSource::WorkingTree => simple_source("working_tree"),
@@ -490,17 +528,10 @@ fn source(app: &App) -> PlaceSource {
             pr: None,
         },
         DiffSource::PullRequest(pr) => {
-            // The whole PR is no subset: no commit list then.
-            let subset = match app.commit_selection_range {
-                Some((start, end)) if start > 0 || end + 1 < app.pr_commits.len() => (start..=end)
-                    .filter_map(|i| app.pr_commits.get(i))
-                    .map(|c| c.oid.clone())
-                    .collect(),
-                _ => Vec::new(),
-            };
             PlaceSource {
                 kind: "pr".to_string(),
-                commits: subset,
+                // The whole PR is no subset: no commit list then.
+                commits: selected.unwrap_or_default(),
                 pr: Some(PlacePr {
                     slug: Slug::from(&pr.key).to_string(),
                     url: pr.url.clone(),
@@ -588,8 +619,8 @@ fn anchored_place(
     place.hunk = found
         .iter()
         .rev()
-        .find_map(|(hunk_idx, _)| *hunk_idx)
-        .and_then(|hunk_idx| hunk_of(file, hunk_idx));
+        .find_map(|(hunk_idx, line)| Some(((*hunk_idx)?, *line)))
+        .and_then(|(hunk_idx, line)| hunk_of(file, hunk_idx, Some(line)));
     Some(place)
 }
 
@@ -684,9 +715,9 @@ fn cursor_place(app: &App) -> Option<Place> {
             let side = clamp_side(row.line, prefer);
             let mut place = file_place(app, row.file_idx, PlaceKind::Cursor)?;
             set_lines(&mut place, side, &[row.line]);
-            place.hunk = row
-                .hunk_idx
-                .and_then(|hunk_idx| hunk_of(&app.diff_files[row.file_idx], hunk_idx));
+            place.hunk = row.hunk_idx.and_then(|hunk_idx| {
+                hunk_of(&app.diff_files[row.file_idx], hunk_idx, Some(row.line))
+            });
             Some(place)
         }
         AnnotatedLine::LineComment {
@@ -742,7 +773,7 @@ fn cursor_place(app: &App) -> Option<Place> {
         }
         AnnotatedLine::HunkHeader { file_idx, hunk_idx } => {
             let mut place = file_place(app, *file_idx, PlaceKind::Cursor)?;
-            place.hunk = hunk_of(&app.diff_files[*file_idx], *hunk_idx);
+            place.hunk = hunk_of(&app.diff_files[*file_idx], *hunk_idx, None);
             Some(place)
         }
         AnnotatedLine::FileHeader { file_idx }
@@ -797,8 +828,8 @@ fn selection_place(app: &App, selection: crate::app::VisualSelection) -> Option<
     set_lines(&mut place, side, &lines);
     place.hunk = rows
         .iter()
-        .find_map(|row| row.hunk_idx)
-        .and_then(|hunk_idx| hunk_of(&app.diff_files[file_idx], hunk_idx));
+        .find_map(|row| Some((row.hunk_idx?, row.line)))
+        .and_then(|(hunk_idx, line)| hunk_of(&app.diff_files[file_idx], hunk_idx, Some(line)));
     Some(place)
 }
 

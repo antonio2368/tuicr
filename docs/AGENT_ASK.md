@@ -46,7 +46,8 @@ existing files get small hooks only, so that upstream merges stay easy.
   `{pid, name, cwd, repo_root, target, slug, started}`. `cwd` is the process cwd. `repo_root` is the
   directory of the checkout (in PR mode the local checkout path of the forge backend, else
   `vcs_info.root_path`; empty when there is none). `target` is a short text: `unstaged changes`,
-  `commits abc1234..def5678`, `PR gh:owner/repo/pr/12`, ... `slug` is `App::session_slug()`. Rewrite the file
+  `commits abc1234^..def5678` (the oldest commit is in the range, as in git's `A^..B`; one commit:
+  `commit abc1234`), `PR gh:owner/repo/pr/12`, ... `slug` is `App::session_slug()`. Rewrite the file
   when `target`/`slug` change (a PR opened from the selector).
 - **Socket:** `<base>/<pid>.sock` (remove an old one first, chmod 600). Remove the socket and the registry
   file at exit (normal exit and panic hook / signal where tuicr already restores the terminal). tuicr has no
@@ -100,7 +101,9 @@ line (overview, file tree focus with no file, commit selector, a modal).
   `comment` / `thread` has it. On a file header: `start`/`end` null, the file only.
 - Selection (visual mode): the diff lines of the range, rows that are not diff lines skipped (like
   `enter_suggestion_from_visual`).
-- `lines`: at most 200; `hunk.text`: at most 300 lines (then `… N more lines`).
+- `lines`: at most 200; `hunk.text`: at most 300 lines, a window around the place (the line of the cursor,
+  the comment or thread, the first line of a selection; the start of the hunk on a hunk header), with
+  `… N earlier lines` before it and `… N more lines` after it.
 - `hunk`: the hunk of the line (cursor, comment, thread), the hunk of the first line of a selection, the hunk
   on a hunk header (then `start`/`end` are null as on a file header); null on an expanded context line (it is
   in no hunk). `checkout` is the `repo_root` of the registry.
@@ -113,7 +116,7 @@ line (overview, file tree focus with no file, commit selector, a modal).
 ### Readable text
 
 ```
-tuicr dunlin · /home/u/projects/x · PR gh:o/r/pr/12 (head 1a2b3c4, base 9f8e7d6)
+tuicr dunlin · /home/u/projects/x · PR gh:o/r/pr/12 (head 1a2b3c4, base 9f8e7d6; selected commit 5e6f7a8)
 Place: src/app.rs:120-124 (new side, selection)
 ```diff
 +    let x = 1;
@@ -127,6 +130,9 @@ Thread by @bob on src/app.rs:122: <first lines>
 ```
 
 The fences are longer than any backtick run in the text. When `place` is null: `Place: none (<mode>)`.
+The parentheses after the target hold the PR head and base, and the selected commits when the selection is
+a part of the target (`selected commits A^..B`, `selected commit A`; `working tree only` when only the
+staged/unstaged rows of a `-r -w` review are picked); no parentheses when there is nothing to add.
 The root is `repo_root`; without one (a PR with no local checkout) the first line says `no local checkout`
 (never tuicr's cwd or the synthetic `forge:` root). A place that is the file only: `Place: src/app.rs (file, modified)`.
 A renamed file adds `; was <old_file>` in the parentheses. A local comment: `Comment (ISSUE) by user: <first
@@ -141,7 +147,8 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
 - Choice of the instance: `--id`/`ID` (the bird name); else the pin of the workspace
   (`<base>/pins/<hex sha256 of the absolute cwd>` holds the pid; used only when that instance is alive); else
   the only live instance; else the instances whose `repo_root` or `cwd` contains the cwd of the command,
-  the longest one when it is unique. A live instance: see "Trust and liveness" in section 1.
+  the longest one when it is unique (`agent::deepest_containing`, the same helper as rule 3 of the bridge
+  choice). A live instance: see "Trust and liveness" in section 1.
 - Exit codes: 0 ok; 2 usage, a bad answer (an error or a line that is not JSON) or a base directory that is
   not private; 3 no unique match (stderr lists the live instances `dunlin  <cwd>  <target>` and asks for the
   ID); 4 no tuicr runs (or the given ID is not live); 5 the socket failed after the connect (no answer
@@ -199,7 +206,7 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   `src/agent/answers.rs` (the model of section 7 and the `App` methods `ask_at_cursor`, `ask_from_visual`,
   `ask_about`, `poll_ask_events`), `src/agent/ui.rs` (the picker). The modes are `InputMode::AskPrompt`
   (not a modal: `where` still gives the place; mode name `ask`) and `InputMode::AskBridgePicker` (`ask picker`).
-- The pinned bridge is `App.agent.pinned = Some(Pinned { pid, seq })`, in memory only (a new tuicr starts
+- The pinned bridge is `App.agent.pinned = Some(Pick { pid, seq })`, in memory only (a new tuicr starts
   without a pin). A refusal `{"ok": false, "error"}` is `lost` with the reason `refused: <error>`.
   The question is cut to 40 characters in the message.
 
@@ -209,7 +216,7 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   environment, so the agent's bash commands have it). The server sends it to the main thread; the main
   thread stores it as the driver with the counter. tuicr windows are not started by pi, so this is the way
   tuicr learns which session talks to it.
-- Stored as `App.agent.driver = Some(Driver { pid, seq })`; `seq` comes from `AgentState::next_seq()`, the
+- Stored as `App.agent.driver = Some(Pick { pid, seq })` (the same type as the pinned bridge); `seq` comes from `AgentState::next_seq()`, the
   counter that the pinned bridge of section 5 also uses, so the later choice wins. Each `where` with a live
   `pi` makes a new choice (a new `seq`), also for the same pid.
 
@@ -233,8 +240,7 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   text) of the question, the box comes back. `AgentAnswer::apply` ignores events after `done`/`lost`.
   `App::remove_agent_answer(id)` / `App::clear_agent_answers()` drop answers; dropping an open question closes
   its connection (the bridge sees the close). `App::agent_answers_changed()` is the hook for a change of the
-  answers (added, removed, new state or text); phase B1 only sets `agent.answers_dirty`, phase B2 rebuilds the
-  annotations there.
+  answers (added, removed, new state or text): it rebuilds the annotations when needed (see Rebuild).
 - Phase B1 (done): sections 5 and the model above. Phase B2 (done): the inline box, the navigator rows, the
   keys on a box and `:answers` below (`src/agent/answer_box.rs`, `src/agent/answers_view.rs`).
 - **Inline box** after the anchor line (the last line of the place), after the local comments and the remote
@@ -273,7 +279,9 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   answer (an open question: close its connection); `i` says the answer is read only; `c`/`s` do nothing
   there (no diff line); `<leader>a` asks about the anchor place again.
 - `:answers` opens a full list (like `:summary`, `InputMode::Answers`): per answer the heading, the place,
-  the question and the first 3 lines of the answer; `j`/`k` select, `g`/`G` first/last, `Enter` jumps to the
+  the question and the first 3 lines of the answer; `j`/`k` select, `g`/`G` first/last, the mouse wheel,
+  `Ctrl-d`/`Ctrl-u` and `Ctrl-f`/`Ctrl-b`/`PageDown`/`PageUp` scroll (the selection moves to an answer in the
+  view when it leaves it), `Enter` jumps to the
   box (when it is not rendered the list stays with the warning `answer not shown in the diff: <place>` or
   `answer not shown, the diff changed: <place>`; in
   single-file view it first goes to the answer's file), `d` removes, `Esc`/`q` closes. `:answers clear`

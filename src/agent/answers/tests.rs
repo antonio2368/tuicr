@@ -156,11 +156,9 @@ fn the_state_machine_follows_the_events_and_ignores_events_after_done() {
 
     tx.send(AskEvent::Started).unwrap();
     tx.send(AskEvent::Partial("It is".to_string())).unwrap();
-    app.agent.answers_dirty = false;
     assert!(app.poll_ask_events());
     assert_eq!(app.agent_answers[0].state, AnswerState::Answering);
     assert_eq!(app.agent_answers[0].text, "It is");
-    assert!(app.agent.answers_dirty, "the hook ran");
 
     tx.send(AskEvent::Answer("It is fine.".to_string()))
         .unwrap();
@@ -172,7 +170,7 @@ fn the_state_machine_follows_the_events_and_ignores_events_after_done() {
     assert!(done.events.is_none(), "the channel is dropped");
     assert_eq!(
         message(&app),
-        "pi vega answered: why is this here and not in the module…"
+        "pi vega answered: why is this here and not in the module …"
     );
     assert!(!app.has_open_questions());
     assert!(!app.poll_ask_events(), "nothing open, nothing new");
@@ -615,7 +613,10 @@ fn the_answers_survive_a_rebuild_and_stay_out_of_the_session() {
 }
 
 #[test]
-fn cut_keeps_short_text() {
-    assert_eq!(cut(" short ", 40), "short");
-    assert_eq!(cut("abcdef", 4), "abc…");
+fn the_short_question_is_cut_to_40_cells() {
+    let (mut answer, _tx) = answer(AnswerState::Done);
+    answer.question = " short ".to_string();
+    assert_eq!(answer.short_question(), "short");
+    answer.question = "x".repeat(50);
+    assert_eq!(answer.short_question(), format!("{}…", "x".repeat(39)));
 }

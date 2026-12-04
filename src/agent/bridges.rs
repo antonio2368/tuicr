@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::{Driver, Pinned};
+use super::Pick;
 
 /// `<bridge dir>/<pid>.json` of one pi session (written by
 /// `nvtour-bridge.ts`). Fields that tuicr does not use are ignored, the
@@ -77,8 +77,8 @@ pub enum Choice {
 /// 4. else [`Choice::Ambiguous`].
 pub fn choose(
     live: &[Bridge],
-    driver: Option<Driver>,
-    pinned: Option<Pinned>,
+    driver: Option<Pick>,
+    pinned: Option<Pick>,
     file: Option<&Path>,
 ) -> Choice {
     let mut chosen: Vec<(u64, u32)> = Vec::new();
@@ -99,24 +99,15 @@ pub fn choose(
         [only] => return Choice::Bridge(only.clone()),
         _ => {}
     }
-    let mut sorted = live.to_vec();
-    sorted.sort_by_key(|bridge| bridge.pid);
-    let Some(file) = file else {
-        return Choice::Ambiguous(sorted);
-    };
-    let scored: Vec<(usize, &Bridge)> = live
-        .iter()
-        .filter(|bridge| !bridge.cwd.is_empty())
-        .filter(|bridge| file.starts_with(Path::new(&bridge.cwd)))
-        .map(|bridge| (Path::new(&bridge.cwd).components().count(), bridge))
-        .collect();
-    let Some(best) = scored.iter().map(|(len, _)| *len).max() else {
-        return Choice::Ambiguous(sorted);
-    };
-    let mut winners = scored.iter().filter(|(len, _)| *len == best);
-    match (winners.next(), winners.next()) {
-        (Some((_, bridge)), None) => Choice::Bridge((*bridge).clone()),
-        _ => Choice::Ambiguous(sorted),
+    let chosen =
+        file.and_then(|file| super::deepest_containing(live, file, |bridge| [bridge.cwd.as_str()]));
+    match chosen {
+        Some(bridge) => Choice::Bridge(bridge.clone()),
+        None => {
+            let mut sorted = live.to_vec();
+            sorted.sort_by_key(|bridge| bridge.pid);
+            Choice::Ambiguous(sorted)
+        }
     }
 }
 
@@ -199,7 +190,7 @@ pub(crate) mod tests {
         // A live pid (the parent of the test) whose socket refuses: a
         // reused pid of a pi that was killed.
         let parent = std::os::unix::process::parent_id();
-        drop(UnixListener::bind(dir.join(format!("{parent}.sock"))).unwrap());
+        crate::agent::registry::dead_socket_file(&dir.join(format!("{parent}.sock")));
         write_bridge(dir, parent, "deneb", "/w");
         // Garbage and files that are not bridges.
         fs::write(dir.join("1.json"), "not json").unwrap();
@@ -241,13 +232,13 @@ pub(crate) mod tests {
     #[test]
     fn the_later_of_driver_and_pinned_wins() {
         let file = Path::new("/home/u/a/src/x.rs");
-        let driver = Some(Driver { pid: 12, seq: 1 });
-        let pinned = Some(Pinned { pid: 11, seq: 2 });
+        let driver = Some(Pick { pid: 12, seq: 1 });
+        let pinned = Some(Pick { pid: 11, seq: 2 });
         assert_eq!(
             picked(choose(&three(), driver, pinned, Some(file))),
             "rigel"
         );
-        let driver = Some(Driver { pid: 12, seq: 3 });
+        let driver = Some(Pick { pid: 12, seq: 3 });
         assert_eq!(
             picked(choose(&three(), driver, pinned, Some(file))),
             "deneb"
@@ -260,15 +251,15 @@ pub(crate) mod tests {
     #[test]
     fn a_gone_driver_or_pin_is_ignored() {
         let file = Path::new("/home/u/a/src/x.rs");
-        let driver = Some(Driver { pid: 99, seq: 5 });
-        let pinned = Some(Pinned { pid: 12, seq: 4 });
+        let driver = Some(Pick { pid: 99, seq: 5 });
+        let pinned = Some(Pick { pid: 12, seq: 4 });
         // The driver is later but gone: the pin.
         assert_eq!(
             picked(choose(&three(), driver, pinned, Some(file))),
             "deneb"
         );
         // Both gone: the cwd decides.
-        let pinned = Some(Pinned { pid: 98, seq: 4 });
+        let pinned = Some(Pick { pid: 98, seq: 4 });
         assert_eq!(picked(choose(&three(), driver, pinned, Some(file))), "vega");
     }
 
@@ -315,7 +306,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(choose(&[], None, None, None), Choice::None);
         assert_eq!(
-            choose(&[], Some(Driver { pid: 1, seq: 1 }), None, None),
+            choose(&[], Some(Pick { pid: 1, seq: 1 }), None, None),
             Choice::None
         );
     }

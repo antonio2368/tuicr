@@ -658,9 +658,7 @@ fn the_cursor_stays_on_its_row_when_a_box_above_grows() {
     // A change that keeps the height does not rebuild.
     let annotations = app.line_annotations.clone();
     app.agent_answers[1].set_text("It is\n\nlonger\n\nand longes");
-    app.agent.answers_dirty = false;
     app.agent_answers_changed();
-    assert!(app.agent.answers_dirty);
     assert_eq!(app.line_annotations, annotations);
 }
 
@@ -935,4 +933,54 @@ fn a_box_that_is_not_rendered_does_not_rebuild_the_annotations() {
         Some(&AnnotatedLine::ReviewCommentsHeader)
     );
     assert!(answer_rows(&app, 1).len() > rows);
+}
+
+#[test]
+fn the_wheel_and_the_page_keys_scroll_the_answers_list() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    let mut app = app_with_answers();
+    let draw = |app: &mut App| {
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::agent::answers_view::render_answers(frame, app, Rect::new(0, 0, 100, 12))
+            })
+            .unwrap();
+    };
+    app.enter_answers_mode();
+    draw(&mut app);
+    let wheel = |app: &mut App, kind| {
+        crate::handler::handle_mouse_event(
+            app,
+            MouseEvent {
+                kind,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+    };
+    wheel(&mut app, MouseEventKind::ScrollDown);
+    let offset = app.agent.answers_view.scroll_offset;
+    assert!(offset > 0, "the wheel scrolls the list");
+    // The next draw keeps the scroll, and the selection is in the view.
+    draw(&mut app);
+    assert_eq!(app.agent.answers_view.scroll_offset, offset);
+    let view = &app.agent.answers_view;
+    let (start, end) = view.ranges[view.selected];
+    assert!(end > view.scroll_offset && start < view.scroll_offset + view.viewport_height);
+
+    crate::handler::handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        app.agent.answers_view.scroll_offset > offset,
+        "Ctrl-d pages down"
+    );
+    crate::handler::handle_key(&mut app, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    wheel(&mut app, MouseEventKind::ScrollUp);
+    draw(&mut app);
+    assert_eq!(app.agent.answers_view.scroll_offset, 0);
+    assert_eq!(app.input_mode, InputMode::Answers);
 }

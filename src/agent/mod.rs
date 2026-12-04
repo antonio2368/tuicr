@@ -36,23 +36,46 @@ mod stub;
 #[cfg(not(unix))]
 pub use stub::{Agent, cleanup_after_panic};
 
-/// The pi session that sent the last `tuicr where` (docs/AGENT_ASK.md
-/// section 6), with the number of the choice that made it the driver.
+/// A choice of a pi session: the driver (the session that sent the last
+/// `tuicr where`, docs/AGENT_ASK.md section 6) or the pinned bridge (the
+/// user picked it, section 5), with the number of that choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Driver {
+pub struct Pick {
     pub pid: u32,
-    /// From [`AgentState::next_seq`]: a later choice (a driver or a pinned
-    /// bridge) has a higher number.
+    /// From [`AgentState::next_seq`]: a later choice has a higher number.
     pub seq: u64,
 }
 
-/// The bridge that the user picked in the bridge picker (docs/AGENT_ASK.md
-/// section 5), with the number of that choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Pinned {
-    pub pid: u32,
-    /// From [`AgentState::next_seq`], like [`Driver::seq`].
-    pub seq: u64,
+/// The item of `items` with the deepest path (the most components) that
+/// contains `target`, among the `paths` of each item (empty ones are
+/// skipped); `None` when no path contains it or two items tie.
+pub fn deepest_containing<'a, T, I>(
+    items: &'a [T],
+    target: &std::path::Path,
+    paths: impl Fn(&'a T) -> I,
+) -> Option<&'a T>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let depth = |item: &'a T| {
+        paths(item)
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .map(std::path::Path::new)
+            .filter(|path| target.starts_with(path))
+            .map(|path| path.components().count())
+            .max()
+    };
+    let scored: Vec<(usize, &T)> = items
+        .iter()
+        .filter_map(|item| depth(item).map(|d| (d, item)))
+        .collect();
+    let best = scored.iter().map(|(d, _)| *d).max()?;
+    let mut winners = scored.iter().filter(|(d, _)| *d == best);
+    match (winners.next(), winners.next()) {
+        (Some((_, item)), None) => Some(item),
+        _ => None,
+    }
 }
 
 /// The agent state of the app.
@@ -60,16 +83,13 @@ pub struct Pinned {
 pub struct AgentState {
     /// The tuicr ID (`dunlin`) while this instance is registered.
     pub name: Option<String>,
-    pub driver: Option<Driver>,
-    pub pinned: Option<Pinned>,
+    pub driver: Option<Pick>,
+    pub pinned: Option<Pick>,
     /// The bridge directory; `None` means the default one
     /// ([`AgentState::bridges_dir`]). Tests set it.
     pub bridge_dir: Option<std::path::PathBuf>,
     /// The ask that waits for the bridge picker or the prompt.
     pub pending_ask: Option<answers::PendingAsk>,
-    /// Set when an answer was added, removed or changed (see
-    /// `App::agent_answers_changed`).
-    pub answers_dirty: bool,
     /// The IDs of all answers, in answer order, when the annotations were
     /// last built (see `App::rebuild_for_answers`).
     pub answer_ids: Vec<String>,
@@ -92,14 +112,14 @@ impl AgentState {
     pub fn set_driver(&mut self, pid: u32) -> bool {
         let changed = self.driver.map(|d| d.pid) != Some(pid);
         let seq = self.next_seq();
-        self.driver = Some(Driver { pid, seq });
+        self.driver = Some(Pick { pid, seq });
         changed
     }
 
     /// Pin the bridge of `pid` (the user picked it).
     pub fn pin(&mut self, pid: u32) {
         let seq = self.next_seq();
-        self.pinned = Some(Pinned { pid, seq });
+        self.pinned = Some(Pick { pid, seq });
     }
 
     /// The directory of the pi bridges.

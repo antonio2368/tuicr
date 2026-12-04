@@ -151,6 +151,11 @@ impl AgentAnswer {
         changed
     }
 
+    /// The question cut to 40 cells (the messages and the navigator).
+    pub fn short_question(&self) -> String {
+        crate::ui::comment_panel::truncate_to_width(self.question.trim(), 40)
+    }
+
     /// Drop the rows of the box (the text, the state or the theme changed).
     pub fn drop_box_cache(&self) {
         self.box_cache.take();
@@ -279,8 +284,6 @@ impl AgentAnswer {
 #[derive(Debug, Clone)]
 pub struct PendingAsk {
     pub place: Place,
-    /// The mode name at the key press (for the readable text).
-    pub mode: String,
     /// The question of `:ask <question>`; `None` opens the prompt.
     pub question: Option<String>,
     /// The chosen bridge (`None` while the picker is open).
@@ -290,16 +293,6 @@ pub struct PendingAsk {
     pub selected: usize,
     /// The text of the prompt.
     pub buffer: String,
-}
-
-/// `text` cut to `max` characters, with `…` when it was longer.
-pub fn cut(text: &str, max: usize) -> String {
-    let text = text.trim();
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let out: String = text.chars().take(max.saturating_sub(1)).collect();
-    format!("{}…", out.trim_end())
 }
 
 /// How long the bridge may take for its first line.
@@ -356,7 +349,6 @@ impl App {
             .as_deref()
             .map(|root| Path::new(root).join(&place.file));
         let mut pending = PendingAsk {
-            mode: place::mode_name(self).to_string(),
             place,
             question,
             bridge: None,
@@ -467,7 +459,8 @@ impl App {
         let cwd = std::env::current_dir().unwrap_or_default();
         // The readable text does not show the slug.
         let identity = Identity::new(self, &name, std::process::id(), &cwd, String::new());
-        let readable = place::readable_text(&identity, Some(&pending.place), &pending.mode);
+        // The mode names only a missing place.
+        let readable = place::readable_text(&identity, Some(&pending.place), "");
         let text = ask::message_text(&id, &question, &name, &readable);
         let request = ask::ask_request(&id, &text, &name);
         let (events, connection) =
@@ -551,7 +544,7 @@ impl App {
                     let message = format!(
                         "pi {} answered: {}",
                         answer.bridge.name,
-                        cut(&answer.question, 40)
+                        answer.short_question()
                     );
                     self.set_message(message);
                 }
@@ -584,15 +577,6 @@ impl App {
                 true
             }
         }
-    }
-
-    /// The hook for a change of the answers (added, removed, a new state or
-    /// text): rebuild the annotations when a box appeared, went away or
-    /// changed its height (`App::rebuild_for_answers`, which keeps the
-    /// cursor on its row). A change inside a box is only drawn again.
-    pub fn agent_answers_changed(&mut self) {
-        self.agent.answers_dirty = true;
-        self.rebuild_for_answers();
     }
 
     /// Remove the answer `id`; an open question's connection is closed.

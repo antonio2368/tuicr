@@ -384,6 +384,12 @@ pub const DEFAULT_BINDINGS: &[Binding] = &[
     B::new(K::Answers, "<Down>", A::CursorDown(1)),
     B::new(K::Answers, "k", A::CursorUp(1)),
     B::new(K::Answers, "<Up>", A::CursorUp(1)),
+    B::new(K::Answers, "<C-d>", A::HalfPageDown),
+    B::new(K::Answers, "<C-u>", A::HalfPageUp),
+    B::new(K::Answers, "<C-f>", A::PageDown),
+    B::new(K::Answers, "<PageDown>", A::PageDown),
+    B::new(K::Answers, "<C-b>", A::PageUp),
+    B::new(K::Answers, "<PageUp>", A::PageUp),
     B::new(K::Answers, "g", A::GoToTop),
     B::new(K::Answers, "<*-G>", A::GoToBottom),
     B::new(K::Answers, "<CR>", A::SubmitInput),
@@ -1057,6 +1063,8 @@ mod tests {
         assert_eq!(answers("<CR>"), Resolution::Run(A::SubmitInput));
         assert_eq!(answers("q"), Resolution::Run(A::ExitMode));
         assert_eq!(answers("<Esc>"), Resolution::Run(A::ExitMode));
+        assert_eq!(answers("<C-d>"), Resolution::Run(A::HalfPageDown));
+        assert_eq!(answers("<PageUp>"), Resolution::Run(A::PageUp));
     }
 
     #[test]

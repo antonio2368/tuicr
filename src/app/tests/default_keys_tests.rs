@@ -492,6 +492,10 @@ fn answers() -> Vec<Row> {
     vec![
         bind([ch('j'), code(Down)], A::CursorDown(1)),
         bind([ch('k'), code(Up)], A::CursorUp(1)),
+        bind([ctrl('d')], A::HalfPageDown),
+        bind([ctrl('u')], A::HalfPageUp),
+        bind([ctrl('f'), code(PageDown)], A::PageDown),
+        bind([ctrl('b'), code(PageUp)], A::PageUp),
         bind([ch('g')], A::GoToTop),
         bind([ch('G')], A::GoToBottom),
         bind([code(Enter)], A::SubmitInput),

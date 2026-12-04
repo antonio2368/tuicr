@@ -20,8 +20,8 @@ use crate::vcs::{TAB_WIDTH, tabify};
 /// Content prefix used on every comment-body line. 4 pad chars + `│` + 2 spaces.
 /// The 4-char left pad lets the bar painter draw `│` up through diff lines
 /// without colliding with the col-6 `▌` add/del prefix.
-const BORDER_PREFIX: &str = "    │  ";
-const BORDER_PREFIX_WIDTH: usize = 7;
+pub(crate) const BORDER_PREFIX: &str = "    │  ";
+pub(crate) const BORDER_PREFIX_WIDTH: usize = 7;
 
 fn grapheme_width(g: &str) -> usize {
     if g == "\t" {
@@ -71,7 +71,7 @@ pub(crate) fn wrap_segments(text: &str, content_area: usize) -> Vec<&str> {
     segments
 }
 
-fn comment_content_width(width: usize) -> usize {
+pub(crate) fn comment_content_width(width: usize) -> usize {
     // Reserve the prefix, a cell to prevent ratatui wrapping exact-fit rows,
     // and a cell for the cursor at the end of a segment.
     width.saturating_sub(BORDER_PREFIX_WIDTH + 2)
@@ -598,7 +598,7 @@ pub fn format_reply_draft_lines(
 }
 
 /// Cut `text` to at most `max` display columns, ending in `…` when cut.
-fn truncate_to_width(text: &str, max: usize) -> String {
+pub(crate) fn truncate_to_width(text: &str, max: usize) -> String {
     if text.width() <= max {
         return text.to_string();
     }
@@ -687,7 +687,7 @@ fn forge_badge_label(kind: Option<ForgeKind>) -> &'static str {
 /// Render `content` as border-prefixed, pre-wrapped lines (no cursor). In
 /// source mode Markdown is syntax-highlighted; in render mode its presentation
 /// form omits source delimiters. The editor has its own cursor-aware variant.
-fn markdown_body_lines(
+pub(crate) fn markdown_body_lines(
     theme: &Theme,
     content: &str,
     content_area: usize,
