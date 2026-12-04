@@ -145,13 +145,15 @@ pub fn format_answer_box(
     render_markdown: bool,
 ) -> Vec<Line<'static>> {
     let lost = answer.state == AnswerState::Lost;
-    let accent = if lost {
-        theme.message_warning_fg
+    // The same outline as the comment boxes; only a lost answer gets the
+    // warning colour, on its heading.
+    let border = crate::ui::styles::comment_border_style(theme, theme.fg_primary);
+    let badge = if lost {
+        border.fg(theme.message_warning_fg)
     } else {
-        theme.branch_name
-    };
-    let border = Style::default().fg(accent);
-    let badge = Style::default().fg(accent).add_modifier(Modifier::BOLD);
+        border
+    }
+    .add_modifier(Modifier::BOLD);
     let question_style = Style::default()
         .fg(theme.fg_secondary)
         .add_modifier(Modifier::ITALIC);

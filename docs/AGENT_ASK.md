@@ -216,8 +216,8 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   question while it is open, for example `reading 0:42`; no state when done; `lost: <reason>` when lost), the
   question as `> ` lines, then the answer rendered as markdown (`ui::markdown::render`, when
   `render_markdown`; else plain, word-wrapped), the text so far with ` …` while it comes. The box has the
-  comment-box frame (`╭── … ╮`, `│`, `╰…╯`) in its own colour (the theme's `branch_name`, `message_warning_fg`
-  when lost). The rows are pre-wrapped to the comment width (from 20 cells on every row fits, below that the
+  comment-box frame (`╭── … ╮`, `│`, `╰…╯`) in the colour of the comment boxes
+  (`styles::comment_border_style`); the heading of a lost answer is `message_warning_fg`. The rows are pre-wrapped to the comment width (from 20 cells on every row fits, below that the
   height paths measure them).
 - **Placement:** `AnnotatedLine::AgentAnswerLine { file_idx, answer_idx, row }`. `App::agent_answer_index`
   maps each anchor to its boxes and their row counts; the annotation builder, both renderers and
