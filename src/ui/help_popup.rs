@@ -651,7 +651,7 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 "  s         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Add editable suggestion for the source line (on a thread: reply)"),
+            Span::raw("Suggest a change to the new-side line, as visual s (on a thread: reply)"),
         ]),
         Line::from(vec![
             Span::styled(

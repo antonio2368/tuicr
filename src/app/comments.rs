@@ -733,7 +733,7 @@ impl App {
                 self.set_message("The thread's line is not in the diff; cannot suggest a change");
                 return true;
             };
-            super::visual::suggestion_buffer(&content)
+            super::visual::suggestion_buffer("suggestion", &content)
         } else {
             (String::new(), 0)
         };

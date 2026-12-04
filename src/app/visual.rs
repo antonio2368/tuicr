@@ -336,13 +336,10 @@ impl App {
             .map(|line| line.raw_content.as_deref().unwrap_or(&line.content))
             .collect::<Vec<_>>()
             .join("\n");
-        let fence_len = code.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1;
-        let fence = "`".repeat(fence_len.max(3));
 
         self.enter_comment_from_visual();
         if self.input_mode == InputMode::Comment {
-            self.comment_buffer = format!("\n{fence}{info}\n{code}\n{fence}");
-            self.comment_cursor = 0;
+            (self.comment_buffer, self.comment_cursor) = suggestion_buffer(&info, &code);
         }
     }
 
@@ -369,74 +366,20 @@ impl App {
         }
     }
 
-    /// Open a suggestion comment for the current source line.
-    ///
-    /// Unlike a normal comment, a suggestion replaces source text. It uses the
-    /// source side resolved for the focused diff row.
+    /// `s` in normal mode: the visual `s` on the cursor line (a range of
+    /// one line), so both check and open a suggestion the same way. Returns
+    /// false when the cursor is not on a diff line.
     pub fn enter_suggestion_for_current_line(&mut self) -> bool {
-        let Some((_, side)) = self.get_line_at_cursor() else {
+        if self.get_line_at_cursor().is_none() {
             return false;
-        };
-        let Some((_, line, content)) =
-            self.suggestion_source_line_at(self.diff_state.cursor_line, side)
-        else {
-            return false;
-        };
-        self.enter_suggestion_comment(LineRange::single(line), side, content.to_string());
-        true
-    }
-
-    /// Return the actual source text and anchor for one annotation and side.
-    /// This does not use `content_for_side`, because that function intentionally
-    /// falls back to the other SBS pane for rendering and copying.
-    fn suggestion_source_line_at(&self, idx: usize, side: LineSide) -> Option<(usize, u32, &str)> {
-        let annotation = self.line_annotations.get(idx)?;
-        match annotation {
-            AnnotatedLine::DiffLine {
-                file_idx,
-                hunk_idx,
-                line_idx,
-                old_lineno,
-                new_lineno,
-            } => {
-                let line = match side {
-                    LineSide::Old => (*old_lineno)?,
-                    LineSide::New => (*new_lineno)?,
-                };
-                let content = self
-                    .diff_files
-                    .get(*file_idx)?
-                    .hunks
-                    .get(*hunk_idx)?
-                    .lines
-                    .get(*line_idx)?
-                    .source_content();
-                Some((*file_idx, line, content))
-            }
-            AnnotatedLine::SideBySideLine {
-                file_idx,
-                hunk_idx,
-                del_line_idx,
-                add_line_idx,
-                old_lineno,
-                new_lineno,
-            } => {
-                let (line_idx, line) = match side {
-                    LineSide::Old => ((*del_line_idx)?, (*old_lineno)?),
-                    LineSide::New => ((*add_line_idx)?, (*new_lineno)?),
-                };
-                let content = self
-                    .diff_files
-                    .get(*file_idx)?
-                    .hunks
-                    .get(*hunk_idx)?
-                    .lines
-                    .get(line_idx)?
-                    .source_content();
-                Some((*file_idx, line, content))
-            }
-            _ => None,
         }
+        self.enter_visual_mode_at_cursor();
+        self.enter_suggestion_from_visual();
+        // Refused (the warning says why): back to normal mode.
+        if self.input_mode == InputMode::VisualSelect {
+            self.exit_visual_mode();
+        }
+        true
     }
 
     /// Source text of the line a remote thread is anchored on, when that line
@@ -458,53 +401,20 @@ impl App {
             })
             .map(|diff_line| diff_line.source_content().to_string())
     }
-
-    fn enter_suggestion_comment(&mut self, range: LineRange, side: LineSide, content: String) {
-        let (buffer, snippet_start) = suggestion_buffer(&content);
-        self.input_mode = InputMode::Comment;
-        self.diff_state.scroll_x = 0;
-        self.comment_buffer = buffer;
-        self.comment_cursor = snippet_start;
-        self.comment_preferred_column = None;
-        self.comment_vim_editor = None;
-        self.comment_vim_command = None;
-        self.comment_vim_pending = CommentVimPending::None;
-        // A suggestion is defined by its fenced body. Keep the user's normal
-        // comment-type default instead of requiring a special configured type.
-        self.comment_type = self.default_comment_type();
-        self.comment_is_review_level = false;
-        self.comment_is_file_level = false;
-        self.comment_line = Some((range.end, side));
-        self.comment_line_range = Some((range, side));
-        self.editing_comment_id = None;
-        self.comment_reply_to = None;
-        self.visual_selection = None;
-    }
 }
 
-/// Suggestion fence around `content`, and the byte offset where the snippet
-/// starts (the text cursor position).
-pub(in crate::app) fn suggestion_buffer(content: &str) -> (String, usize) {
-    let fence = suggestion_fence(content);
-    let snippet_start = fence.len() + "suggestion\n".len();
-    (
-        format!("{fence}suggestion\n{content}\n{fence}"),
-        snippet_start,
-    )
+/// The buffer of a suggestion of `code` with the fence info `info`, and the
+/// byte offset where the code starts (the text cursor): no line above the
+/// block, so the cursor is in the code at once.
+pub(in crate::app) fn suggestion_buffer(info: &str, code: &str) -> (String, usize) {
+    let fence = code_fence(code);
+    let start = fence.len() + info.len() + 1;
+    (format!("{fence}{info}\n{code}\n{fence}"), start)
 }
 
-/// Use a fence longer than every backtick run in the replacement. This keeps
-/// embedded Markdown fences editable without closing the suggestion block.
-fn suggestion_fence(content: &str) -> String {
-    let mut longest_run = 0;
-    let mut current_run = 0;
-    for ch in content.chars() {
-        if ch == '`' {
-            current_run += 1;
-            longest_run = longest_run.max(current_run);
-        } else {
-            current_run = 0;
-        }
-    }
-    "`".repeat((longest_run + 1).max(3))
+/// A fence longer than every backtick run in `code` (at least 3), so
+/// embedded Markdown fences do not close the block.
+pub(crate) fn code_fence(code: &str) -> String {
+    let fence_len = code.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1;
+    "`".repeat(fence_len.max(3))
 }

@@ -2348,6 +2348,7 @@ mod submit;
 mod theme_picker;
 mod tree;
 mod visual;
+pub(crate) use visual::code_fence;
 
 #[cfg(test)]
 mod tests;

@@ -833,23 +833,8 @@ fn selection_place(app: &App, selection: crate::app::VisualSelection) -> Option<
     Some(place)
 }
 
-/// A code fence longer than any backtick run in `text` (at least 3).
-pub fn fence_for(text: &str) -> String {
-    let mut longest = 0;
-    let mut run = 0;
-    for ch in text.chars() {
-        if ch == '`' {
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    "`".repeat((longest + 1).max(3))
-}
-
 fn push_fenced(out: &mut Vec<String>, lang: &str, body: &str) {
-    let fence = fence_for(body);
+    let fence = crate::app::code_fence(body);
     out.push(format!("{fence}{lang}"));
     out.push(body.to_string());
     out.push(fence);

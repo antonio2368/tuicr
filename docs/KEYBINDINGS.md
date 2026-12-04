@@ -182,7 +182,7 @@ The title shows the selected comment's position and the total (`Comments · 17/3
 | `R` | Toggle hunk reviewed |
 | `Space` | Expand / collapse the file under the cursor, independent of reviewed/generated status (diff panel; no effect in single-file view) |
 | `c` | Add line comment (or file comment if not on a diff line); on a remote review thread, reply to the thread |
-| `s` | Add an editable `suggestion` block for the focused source line; on a remote review thread, reply with a suggestion for the thread's line |
+| `s` | Add an editable `suggestion` block for the focused new-side source line (as visual `s` on that line); on a remote review thread, reply with a suggestion for the thread's line |
 | `C` | Add file comment |
 | `<leader>c` | Add review comment |
 | `<leader>a` | Ask a pi session about the line under the cursor (see [Asking pi](#asking-pi)) |
@@ -264,7 +264,10 @@ across gaps (including deleted-only rows) or expanded context are rejected.
 Unchanged context between added code blocks is included in the suggestion.
 GitLab suggestions can include at most 100 lines above the final selected line.
 
-In normal mode `s` makes a suggestion from the focused source line alone.
+In normal mode `s` makes a suggestion from the focused source line alone: it is
+visual `s` on that one line, with the same rules (new side only, the GitLab
+`suggestion:-0+0` info string). Both open the comment box with the block on its first
+line and the cursor at the start of the code.
 When Markdown rendering is enabled, a suggestion body uses the reviewed file's syntax;
 an explicit language fence continues to use that declared language.
 

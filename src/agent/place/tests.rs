@@ -507,9 +507,10 @@ fn readable_text_without_a_place_names_the_mode() {
 
 #[test]
 fn fences_are_longer_than_any_backtick_run() {
-    assert_eq!(fence_for("plain"), "```");
-    assert_eq!(fence_for("a `b` c"), "```");
-    assert_eq!(fence_for("````"), "`````");
+    use crate::app::code_fence;
+    assert_eq!(code_fence("plain"), "```");
+    assert_eq!(code_fence("a `b` c"), "```");
+    assert_eq!(code_fence("````"), "`````");
 }
 
 #[test]

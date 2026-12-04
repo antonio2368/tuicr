@@ -237,7 +237,7 @@ fn suggestion_can_be_edited_and_saved_as_a_ranged_line_comment() {
 }
 
 #[test]
-fn suggestion_uses_the_actual_old_side_content_in_side_by_side_view() {
+fn suggestion_on_an_old_side_line_warns_as_visual_s() {
     let mut app = build_app();
     app.diff_view_mode = DiffViewMode::SideBySide;
     app.cursor_side = LineSide::Old;
@@ -254,11 +254,14 @@ fn suggestion_uses_the_actual_old_side_content_in_side_by_side_view() {
         new_lineno: Some(8),
     }];
 
+    // As visual `s`: an old-side line cannot be replaced.
     assert!(app.enter_suggestion_for_current_line());
-    assert_eq!(app.comment_buffer, "```suggestion\nold value\n```");
+    assert_eq!(app.input_mode, InputMode::Normal);
+    assert!(app.visual_selection.is_none());
+    assert!(app.comment_buffer.is_empty());
     assert_eq!(
-        app.comment_line_range,
-        Some((LineRange::single(3), LineSide::Old))
+        app.message.as_ref().map(|m| m.content.as_str()),
+        Some("Suggestions can only replace lines on the new side of the diff")
     );
 }
 
@@ -299,7 +302,7 @@ fn visual_suggestion_skips_inline_thread_reply_and_answer_rows() {
 
     app.enter_suggestion_from_visual();
     assert_eq!(app.input_mode, InputMode::Comment);
-    assert_eq!(app.comment_buffer, "\n```suggestion\nfirst\nsecond\n```");
+    assert_eq!(app.comment_buffer, "```suggestion\nfirst\nsecond\n```");
     assert_eq!(
         app.comment_line_range,
         Some((LineRange::new(10, 11), LineSide::New))
@@ -611,11 +614,9 @@ fn visual_suggestion_prefills_selected_side_in_both_views() {
                 } else {
                     ("\tnew β", 20)
                 };
-                assert_eq!(
-                    app.comment_buffer,
-                    format!("\n```suggestion\n{code}\n\n```")
-                );
-                assert_eq!(app.comment_cursor, 0);
+                assert_eq!(app.comment_buffer, format!("```suggestion\n{code}\n\n```"));
+                // The cursor is at the start of the code.
+                assert_eq!(app.comment_cursor, "```suggestion\n".len());
                 assert_eq!(
                     app.comment_line_range,
                     Some((LineRange::new(line, line + 1), side))
@@ -751,7 +752,7 @@ fn visual_suggestion_allows_context_between_added_blocks() {
                 assert_eq!(app.input_mode, InputMode::Comment);
                 assert_eq!(
                     app.comment_buffer,
-                    format!("\n```suggestion\nfirst\n{context}\nsecond\n```")
+                    format!("```suggestion\nfirst\n{context}\nsecond\n```")
                 );
                 assert_eq!(
                     app.comment_line_range,
@@ -773,7 +774,7 @@ fn visual_suggestion_allows_context_around_one_added_block() {
         assert_eq!(app.input_mode, InputMode::Comment);
         assert_eq!(
             app.comment_buffer,
-            "\n```suggestion\nbefore\nfirst\n\nsecond\nafter\n```"
+            "```suggestion\nbefore\nfirst\n\nsecond\nafter\n```"
         );
     }
 }
@@ -782,13 +783,10 @@ fn visual_suggestion_allows_context_around_one_added_block() {
 fn visual_suggestion_uses_gitlab_offsets_relative_to_range_end() {
     use crate::forge::traits::{ForgeRepository, PrSessionKey};
     for (patch, expected) in [
-        (
-            "@@ -1 +1 @@\n-old\n+new\n",
-            "\n```suggestion:-0+0\nnew\n```",
-        ),
+        ("@@ -1 +1 @@\n-old\n+new\n", "```suggestion:-0+0\nnew\n```"),
         (
             "@@ -1,2 +1,2 @@\n first\n second\n",
-            "\n```suggestion:-1+0\nfirst\nsecond\n```",
+            "```suggestion:-1+0\nfirst\nsecond\n```",
         ),
     ] {
         let mut app = suggestion_app_from_patch(patch);
@@ -809,6 +807,31 @@ fn visual_suggestion_uses_gitlab_offsets_relative_to_range_end() {
         }));
         app.enter_suggestion_from_visual();
         assert_eq!(app.comment_buffer, expected);
+
+        // Normal `s` on the last line is the same as visual `s` on it: the
+        // GitLab info string and the cursor at the start of the code.
+        app.exit_comment_mode();
+        let last = app
+            .line_annotations
+            .iter()
+            .rposition(|a| {
+                matches!(
+                    a,
+                    AnnotatedLine::DiffLine {
+                        new_lineno: Some(_),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        app.diff_state.cursor_line = last;
+        assert!(app.enter_suggestion_for_current_line());
+        let code = expected.lines().rev().nth(1).unwrap();
+        assert_eq!(
+            app.comment_buffer,
+            format!("```suggestion:-0+0\n{code}\n```")
+        );
+        assert_eq!(app.comment_cursor, "```suggestion:-0+0\n".len());
     }
 }
 
@@ -864,7 +887,7 @@ fn sbs_visual_suggestion_spans_a_deletion_run_between_new_lines() {
         "unexpected warning: {:?}",
         app.message
     );
-    assert_eq!(app.comment_buffer, "\n```suggestion\nbefore\nafter\n```");
+    assert_eq!(app.comment_buffer, "```suggestion\nbefore\nafter\n```");
     assert_eq!(
         app.comment_line_range,
         Some((LineRange::new(1, 2), LineSide::New))
@@ -938,7 +961,7 @@ fn visual_suggestion_fence_is_longer_than_backticks_in_code() {
     app.enter_suggestion_from_visual();
     assert_eq!(
         app.comment_buffer,
-        "\n`````suggestion\n```\ntext\n````\n`````"
+        "`````suggestion\n```\ntext\n````\n`````"
     );
 }
 
@@ -975,7 +998,7 @@ fn visual_suggestion_skips_existing_comment_rows() {
                 crate::handler::handle_visual_action(&mut app, Action::AddRangeSuggestion);
 
                 assert_eq!(app.input_mode, InputMode::Comment);
-                assert_eq!(app.comment_buffer, "\n```suggestion\nfirst\nsecond\n```");
+                assert_eq!(app.comment_buffer, "```suggestion\nfirst\nsecond\n```");
                 assert_eq!(
                     app.comment_line_range,
                     Some((LineRange::new(1, 2), LineSide::New))
