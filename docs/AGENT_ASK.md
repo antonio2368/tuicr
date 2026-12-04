@@ -173,7 +173,9 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   `done`/`lost` are ignored.
 - `App::poll_ask_events()` in the main loop drains all channels (`while let Ok`), updates the answers,
   rebuilds the annotations when a box changes height, and returns true (redraw) when something changed.
-  While a question is open the loop redraws each tick.
+  While a question is open and no event comes, it returns true at most every 500 ms
+  (`OPEN_REDRAW_INTERVAL`), so the elapsed time in the box heading moves on without a redraw each
+  tick (50 ms).
 - When an answer is done or lost: message `pi vega answered: <question, cut>` / `pi vega: lost (<reason>)`.
 - Code: `src/agent/bridges.rs` (`live_bridges`, `choose` → `Choice::{Bridge, Ambiguous, None}`),
   `src/agent/ask.rs` (`new_question_id`, `message_text`, `spawn_client` → `(Receiver<AskEvent>, Connection)`),
@@ -206,19 +208,38 @@ more lines`); `lines` over the limit end with `… N more lines` in the fence.
   its connection (the bridge sees the close). `App::agent_answers_changed()` is the hook for a change of the
   answers (added, removed, new state or text); phase B1 only sets `agent.answers_dirty`, phase B2 rebuilds the
   annotations there.
-- Phase B1 (done): sections 5 and the model above. Phase B2: the inline box, the navigator rows, the keys on a
-  box and `:answers` below.
-- **Inline box** after the anchor line (the last line of the place), after the remote threads of that line:
-  a heading `🧭 vega · 12:04 · <state>` (no state when done), the question as `> ` lines, then the answer
-  rendered as markdown (`ui::markdown::render`, when `render_markdown`; else plain), the text so far with
-  ` …` while it comes. Built through the same paths as the remote threads, so that both renderers, all anchor
-  sites and all height paths have it; the count of rows must equal the annotations
-  (`expand_gap_tests.rs:1315`-style test with answers).
-- An answer whose anchor is not rendered (the file is gone or hidden): only in `:answers`.
-- **Comment navigator:** one row per answer (`🧭` + the question), selecting it jumps to the box.
-- **Keys on a box:** `y` copies the answer; `d` (the key that deletes a comment) removes the answer (an open
-  question: close its connection).
-- `:answers` opens a full list (like `:summary`): per answer the heading, the place, the question and the
-  first lines of the answer; `j`/`k` select, `Enter` jumps to the box, `d` removes, `Esc` closes.
-  `:answers clear` removes all.
+- Phase B1 (done): sections 5 and the model above. Phase B2 (done): the inline box, the navigator rows, the
+  keys on a box and `:answers` below (`src/agent/answer_box.rs`, `src/agent/answers_view.rs`).
+- **Inline box** after the anchor line (the last line of the place), after the local comments and the remote
+  threads of that line: a heading `🧭 vega · 12:04 · <state> <m:ss>` (the state and the time since the
+  question while it is open, for example `reading 0:42`; no state when done; `lost: <reason>` when lost), the
+  question as `> ` lines, then the answer rendered as markdown (`ui::markdown::render`, when
+  `render_markdown`; else plain, word-wrapped), the text so far with ` …` while it comes. The box has the
+  comment-box frame (`╭── … ╮`, `│`, `╰…╯`) in its own colour (the theme's `branch_name`, `message_warning_fg`
+  when lost). The rows are pre-wrapped to the comment width (from 20 cells on every row fits, below that the
+  height paths measure them).
+- **Placement:** `AnnotatedLine::AgentAnswerLine { file_idx, answer_idx, row }`. `App::agent_answer_index`
+  maps each anchor to its boxes and their row counts; the annotation builder, both renderers and
+  `file_render_body_height` ask it. A box goes after a rendered row (a diff line, a side-by-side row or an
+  expanded context line) when the row has the anchor's number on the anchor's side: a row gets the old-side
+  answers of its old number and the new-side answers of its new number, in answer order, after every
+  comment and thread of the row (a side-by-side pair row holds the deleted and the added line, so their
+  boxes share the row). A file-only answer goes after the file comments of its file.
+- An answer whose anchor is not rendered (the file is gone, hidden by a filter or collapsed as reviewed, the
+  line in no hunk and no expanded context): no box, only in `:answers` (marked `not shown in the diff`).
+- **Rebuild:** `App::agent_answers_changed()` rebuilds the annotations only when the layout (the ID and the
+  row count of each box) changed; a change inside a box is only drawn again. The rebuild keeps the cursor,
+  the top row of the view and a visual selection on the same logical rows (answer rows by answer ID and
+  row; a removed row maps to the nearest row above it), so a box that grows above the cursor does not
+  move it.
+- **Comment navigator:** one row per rendered box (`🧭` + the question, cut to 40), selecting it jumps to the
+  box.
+- **Keys on a box:** `y` and `Y` copy the answer (on a box `y` does not export the review); `dd` removes the
+  answer (an open question: close its connection); `i` says the answer is read only; `c`/`s` do nothing
+  there (no diff line); `<leader>a` asks about the anchor place again.
+- `:answers` opens a full list (like `:summary`, `InputMode::Answers`): per answer the heading, the place,
+  the question and the first 3 lines of the answer; `j`/`k` select, `g`/`G` first/last, `Enter` jumps to the
+  box (when it is not rendered the list stays with the warning `answer not shown in the diff: <place>`; in
+  single-file view it first goes to the answer's file), `d` removes, `Esc`/`q` closes. `:answers clear`
+  removes all (`Removed N answers`).
 - Help popup, `docs/KEYBINDINGS.md`, `README.md` and `AGENTS.md` list the keys, the commands and the module.

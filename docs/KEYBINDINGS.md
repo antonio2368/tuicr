@@ -222,6 +222,32 @@ lists the sessions (`vega  ~/projects/x`): `j`/`k` move, `Enter` asks that sessi
 and remembers it, `Esc` cancels. The message bar says when pi answered
 (`pi vega answered: …`) or when the question was lost. See `docs/AGENT_ASK.md`.
 
+The answer shows in a box under the asked line (the last line of a selection), after
+the comments and threads of that line; a question about a whole file shows after the
+file header. The heading is `🧭 vega · 12:04` and, while the answer comes, the state
+and the time since the question (`reading 0:42`); a lost question shows the reason.
+Then the question (`> …`) and the answer, rendered as Markdown (`:set
+no-render-markdown` shows the source), with ` …` while it still comes. The comment
+list has one `🧭` row per box. The answers are in memory only: they are not comments,
+so they are never saved, exported or submitted.
+
+| Key (on an answer box) | Action |
+|-----|--------|
+| `y` / `Y` | Copy the answer |
+| `dd` | Remove the answer (an open question is closed) |
+| `<leader>a` | Ask again about the same line |
+
+`:answers` lists all answers in place of the diff, also the ones whose line is not in
+the diff: the heading, the place, the question and the first lines of the answer.
+
+| Key (`:answers`) | Action |
+|-----|--------|
+| `j` / `k` | Select the next / previous answer |
+| `g` / `G` | Select the first / last answer |
+| `Enter` | Jump to the box in the diff (`answer not shown in the diff: …` when it is not there) |
+| `d` | Remove the selected answer |
+| `Esc` / `q` | Close the list |
+
 ## Comment mode
 
 | Key | Action |
@@ -272,6 +298,8 @@ In command mode,
 | `:theme <name>` | Apply and save `<name>` directly, without opening the picker |
 | `:ask` | Ask a pi session about the cursor line: open the `ask vega: ` prompt (Unix only) |
 | `:ask <question>` | Ask a pi session about the cursor line at once |
+| `:answers` | List the answers from pi; `j`/`k` select, `Enter` jumps, `d` removes (Unix only) |
+| `:answers clear` | Remove all answers from pi |
 | `:focus` (`:f`) | Toggle single-file view |
 | `:stage` | Stage reviewed files (unstaged diffs only) |
 | `:vim` (`:set vim!`) / `:novim` (`:set novim`) / `:set vim` | Toggle / disable / enable vim modal editing in the comment box (overrides `comment_vim`) |

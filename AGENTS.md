@@ -15,14 +15,16 @@ tuicr is a Rust terminal UI application and library for code reviews. Here's the
 src/
 ├── lib.rs               # Public crate surface: ReviewStore, session/comment types, core modules
 ├── main.rs              # Entry point, event loop, action dispatch
-├── agent/               # Local fork feature (docs/AGENT_ASK.md), Unix only: `tuicr where`/`attach`, the ask (`<leader>a`)
-│   ├── mod.rs           # AgentState (tuicr ID, driver/pinned + seq counter, pending ask) on App, Agent hooks, run_cli
+├── agent/               # Local fork feature (docs/AGENT_ASK.md), Unix only: `tuicr where`/`attach`, the ask (`<leader>a`), the answers
+│   ├── mod.rs           # AgentState (tuicr ID, driver/pinned + seq counter, pending ask, answer layout, :answers state) on App, Agent hooks, run_cli
 │   ├── place.rs         # place(&App) -> Option<Place>, Identity, readable_text() (also for the ask)
 │   ├── registry.rs      # Base/bridge dirs, BIRDS names (O_EXCL claim), <pid>.json registry, pins
 │   ├── server.rs        # UnixListener thread: ping/where over the published Snapshot, driver channel
 │   ├── bridges.rs       # Live pi bridges (<bridge dir>/*.json) and the bridge choice for an ask
 │   ├── ask.rs           # Question ID, ask message text, client thread (mpsc events, closable Connection)
-│   ├── answers.rs       # AgentAnswer/AnswerState model, PendingAsk, App ask/prompt/picker/poll methods
+│   ├── answers.rs       # AgentAnswer/AnswerState model, PendingAsk, App ask/prompt/picker/poll methods (redraw at most every 500 ms while open)
+│   ├── answer_box.rs    # Inline answer box: format_answer_box, AnswerIndex (anchor -> boxes + rows), annotation/render helpers, cursor-keeping rebuild, y/dd/navigator/jump on a box
+│   ├── answers_view.rs  # `:answers` list (InputMode::Answers): render, j/k/Enter/d/Esc, `:answers clear`
 │   ├── ui.rs            # Bridge picker modal (InputMode::AskBridgePicker)
 │   ├── runtime.rs       # Agent: start/poll/publish/shutdown, panic-hook cleanup
 │   ├── cli.rs           # Instance choice and the `where`/`attach` commands (exit codes 0/2/3/4/5)
@@ -205,6 +207,7 @@ Repository-managed agent integrations:
 - `VisualSelect` - visual mode for range comments and fenced suggestions
 - `ThemePicker` - runtime `:theme` picker (`src/app/theme_picker.rs`, `src/ui/theme_picker.rs`): `j`/`k` live-previews a theme by reassigning `App::theme` (cheap, no extra invalidation — every renderer reads `&app.theme` per frame); `/` opens a filter draft (same shape as the file tree's `i`/`e`/`/` prompts, committed on `Enter`, discarded on `Esc` without touching the applied filter); `Enter` on the picker keeps the preview for the session — like every other `:set`/`:vim`/`:wrap` toggle it never writes `config.toml`; `Esc` on the picker reverts to a `Theme` snapshot taken on entry (`Theme` has a manual `Clone` impl since its `OnceLock` syntax-highlighter cache isn't `Clone`) `:theme <name>` applies directly without opening the picker.
 - `AskPrompt` / `AskBridgePicker` - the ask to pi of this fork (`docs/AGENT_ASK.md`): the `ask vega: ` one-line prompt (keys like `Search`) and the picker of the pi session. The answers are `App::agent_answers` (`src/agent/answers.rs`), in memory only, never in `ReviewSession`
+- `Answers` - the `:answers` list of this fork (`src/agent/answers_view.rs`), built like `Summary`: replaces the diff, keeps the file sidebar; `j`/`k` select, `Enter` jumps to the inline box (or warns `answer not shown in the diff: <place>`), `d` removes, `Esc` closes
 
 **ReviewSession** (`src/model/review.rs`):
 
@@ -240,7 +243,8 @@ Repository-managed agent integrations:
 - **Infinite scroll**: All files rendered into one `Vec<Line>`, then sliced by `scroll_offset`
 - **Inline comments**: Comments are rendered in `app_layout.rs` after file headers and after relevant diff lines
 - **Reply drafts in the diff**: `AnnotatedLine::ReplyDraft { reply_idx }` (absolute index into `session.reply_comments`) rows sit after a thread's last remote row and before its footer row. `rebuild_annotations` joins drafts to threads by `thread.id` (`App::reply_drafts_by_thread`; thread indices change on every refetch) and sends drafts whose thread is not rendered to `App::orphan_reply_indices`, drawn as standalone boxes in the review-comments section. A thread with a draft is always shown (`App::thread_render_decision`), whatever `:comments` says. Every height path must count draft rows through `App::thread_display_lines`; the reply editor is `App::comment_reply_to` and renders inside the thread (`diff_view::append_remote_thread`).
-- **Comment navigator**: Built from `line_annotations` in rendered order. Local review/file/line comments and visible remote threads appear as compact rows; selecting one calls `move_cursor_to_annotation()` so the diff viewport scrolls to the comment.
+- **Answer boxes (this fork)**: `AnnotatedLine::AgentAnswerLine { file_idx, answer_idx, row }` is one row of the inline box of `App::agent_answers[answer_idx]`. `src/agent/answer_box.rs` owns the layout: `App::agent_answer_index` maps each anchor `(path, line, side)` to its boxes with their row counts, and the annotation builder (`rebuild_annotations`, both diff builders, expanded context lines, the file-only slot after the file comments), both renderers (`append_answer_boxes`) and `file_render_body_height` all ask it, so a box sits after every comment and remote thread of its row and the counts agree. A rendered row gets the old-side answers of its old number and the new-side answers of its new number (a side-by-side pair row has both). `App::agent_answers_changed()` rebuilds only when a box appears, goes or changes its height, and keeps the cursor, the view top and a visual selection on the same logical rows (`rebuild_for_answers`). Answers are not comments: never put them in `session.files` or `session.reply_comments` (so they are never saved, exported or submitted); `dd` on a box removes the answer from `delete_comment_at_cursor`, `y`/`Y` copy it, `i` says read only.
+- **Comment navigator**: Built from `line_annotations` in rendered order. Local review/file/line comments, visible remote threads and the answer boxes of this fork (`🧭` + the question, `CommentNavigatorKind::Answer`) appear as compact rows; selecting one calls `move_cursor_to_annotation()` so the diff viewport scrolls to the comment.
 - **Session loading**: `App::new()` calls manifest-backed persistence helpers to restore previous review
 - **Collaborative session writes**: session JSON saves use a storage lock plus temp-file rename, with stale sidecar lock recovery if a process crashes while holding the lock. The TUI keeps a persisted-session snapshot so polling, `:e`, and autosave can merge external comment additions, edits, and deletions (`tuicr review add`/`delete`) without overwriting local edits; any merged change schedules a redraw.
 - **Clipboard**: Uses `arboard` crate for cross-platform clipboard support

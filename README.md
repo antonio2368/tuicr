@@ -21,6 +21,9 @@
   structured markdown to your clipboard, or pipe to stdout.
 - Works with git, jj, and mercurial. Reviews uncommitted changes, commit ranges, or any GitHub PR,
   GitLab MR, Gitea PR, Bitbucket PR, Azure DevOps PR, or Gerrit change.
+- Local to this fork (Unix only): ask a running pi session about the line under the cursor
+  (`<leader>a`, `:ask`) and read its answer in a box under the line (`:answers` lists them).
+  It needs the nvtour pi bridge; see [docs/AGENT_ASK.md](docs/AGENT_ASK.md).
 
 ## Install
 
@@ -333,7 +336,8 @@ A first-session cheatsheet. Press `?` inside tuicr for the full reference.
 | `r` | Toggle file reviewed |
 | `R` | Toggle hunk reviewed |
 | `e` | Open focused file in `$EDITOR` (in PR review: the PR's revision, as a read-only copy when the checkout differs) |
-| `y` | Copy review to clipboard |
+| `y` | Copy review to clipboard (on an answer box from pi: copy the answer) |
+| `<leader>a` / `:ask` | Ask pi about the cursor line (this fork, needs the nvtour pi bridge); `:answers` lists the answers, `dd` on a box removes it |
 | `:edit` | Open focused file in `$EDITOR` |
 | `:submit` | Push review to GitHub, GitLab, Gitea, Bitbucket, Azure DevOps, or Gerrit |
 | `:open-url` | Open the reviewed PR in the system browser |
