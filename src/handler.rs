@@ -112,6 +112,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["submit draft"], CommandKind::Submit(SubmitEvent::Draft)),
     CommandSpec::new(&["summary"], CommandKind::Summary),
     CommandSpec::new(&["theme"], CommandKind::ThemePicker),
+    CommandSpec::new(&["ask"], CommandKind::Ask),
     CommandSpec::new(
         &["comments unresolved"],
         CommandKind::Comments(PrCommentsVisibility::Unresolved),
@@ -181,6 +182,8 @@ enum CommandKind {
     Submit(SubmitEvent),
     Comments(PrCommentsVisibility),
     ThemePicker,
+    /// `:ask`: open the ask prompt for the cursor place (docs/AGENT_ASK.md).
+    Ask,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -738,6 +741,9 @@ pub fn handle_command_action(app: &mut App, action: Action) {
             } else if let Some((lineno, side)) = parse_lineno_command(&cmd) {
                 app.go_to_source_line(lineno, side);
                 CommandAfterDispatch::ExitCommandMode
+            } else if let Some(question) = cmd.strip_prefix("ask ") {
+                ask_from_command(app, Some(question.trim().to_string()));
+                CommandAfterDispatch::KeepMode
             } else if let Some(name) = cmd.strip_prefix("theme ") {
                 let name = name.trim();
                 if name.is_empty() {
@@ -757,6 +763,14 @@ pub fn handle_command_action(app: &mut App, action: Action) {
         Action::Quit => app.should_quit = true,
         _ => {}
     }
+}
+
+/// `:ask` / `:ask <question>`: take the cursor place (the command line
+/// keeps it), leave command mode, then ask.
+fn ask_from_command(app: &mut App, question: Option<String>) {
+    let place = crate::agent::place::place(app);
+    app.exit_command_mode();
+    app.ask_about(place, question);
 }
 
 fn command_spec_for(cmd: &str) -> Option<&'static CommandSpec> {
@@ -1005,6 +1019,10 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
         CommandKind::ThemePicker => {
             app.exit_command_mode();
             app.enter_theme_picker_mode();
+            CommandAfterDispatch::KeepMode
+        }
+        CommandKind::Ask => {
+            ask_from_command(app, None);
             CommandAfterDispatch::KeepMode
         }
         CommandKind::Version => {
@@ -1333,6 +1351,55 @@ pub fn handle_search_action(app: &mut App, action: Action) {
             }
             app.exit_search_mode();
         }
+        Action::Quit => app.should_quit = true,
+        _ => {}
+    }
+}
+
+/// Handle actions in the ask prompt (`ask vega: `), a one-line input like
+/// `/` search.
+pub fn handle_ask_prompt_action(app: &mut App, action: Action) {
+    match action {
+        Action::InsertChar(c) => {
+            if let Some(buffer) = app.ask_prompt_buffer_mut() {
+                buffer.push(c);
+            }
+        }
+        Action::Paste(text) => {
+            if let Some(buffer) = app.ask_prompt_buffer_mut() {
+                push_single_line(buffer, &text);
+            }
+        }
+        Action::DeleteChar => {
+            if let Some(buffer) = app.ask_prompt_buffer_mut() {
+                buffer.pop();
+            }
+        }
+        Action::DeleteWord => {
+            if let Some(buffer) = app.ask_prompt_buffer_mut() {
+                let cursor = buffer.len();
+                delete_word_before(buffer, cursor);
+            }
+        }
+        Action::ClearLine => {
+            if let Some(buffer) = app.ask_prompt_buffer_mut() {
+                buffer.clear();
+            }
+        }
+        Action::ExitMode => app.cancel_ask(),
+        Action::SubmitInput => app.submit_ask_prompt(),
+        Action::Quit => app.should_quit = true,
+        _ => {}
+    }
+}
+
+/// Handle actions in the ask's bridge picker.
+pub fn handle_ask_bridge_picker_action(app: &mut App, action: Action) {
+    match action {
+        Action::CursorDown(n) => app.move_ask_picker(n as isize),
+        Action::CursorUp(n) => app.move_ask_picker(-(n as isize)),
+        Action::SubmitInput => app.confirm_ask_picker(),
+        Action::ExitMode => app.cancel_ask(),
         Action::Quit => app.should_quit = true,
         _ => {}
     }
@@ -1670,6 +1737,7 @@ pub fn handle_visual_action(app: &mut App, action: Action) {
                 app.exit_visual_mode();
             }
         }
+        Action::AskAgent => app.ask_from_visual(),
         Action::ExportToClipboard => {
             match app.copy_visual_selection() {
                 Ok(0) => app.set_message("Nothing to copy"),

@@ -298,16 +298,18 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
 
     // In command/search mode, show the input on the left (vim-style)
-    let left_spans = if matches!(app.input_mode, InputMode::Command | InputMode::Search) {
-        let prefix = if app.input_mode == InputMode::Command {
-            ":"
-        } else {
-            "/"
-        };
-        let buffer = if app.input_mode == InputMode::Command {
-            &app.command_buffer
-        } else {
-            &app.search_buffer
+    let left_spans = if matches!(
+        app.input_mode,
+        InputMode::Command | InputMode::Search | InputMode::AskPrompt
+    ) {
+        let (prefix, buffer) = match app.input_mode {
+            InputMode::Command => (":".to_string(), app.command_buffer.as_str()),
+            InputMode::AskPrompt => (
+                app.ask_prompt_prefix()
+                    .unwrap_or_else(|| "ask: ".to_string()),
+                app.ask_prompt_buffer().unwrap_or(""),
+            ),
+            _ => ("/".to_string(), app.search_buffer.as_str()),
         };
         let command_text = format!("{prefix}{buffer}");
         vec![Span::styled(
@@ -346,6 +348,7 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             InputMode::SubmitConfirm => " SUBMIT ".to_string(),
             InputMode::SubmitActionPicker => " SUBMIT ".to_string(),
             InputMode::ThemePicker => " THEME ".to_string(),
+            InputMode::AskPrompt | InputMode::AskBridgePicker => " ASK ".to_string(),
         };
 
         let mode_span = Span::styled(mode_str, styles::mode_style(theme));
@@ -416,6 +419,10 @@ pub fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 InputMode::ThemePicker => Cow::Borrowed(
                     "   j/k move \u{00b7} \u{21b5} apply \u{00b7} / filter \u{00b7} esc cancel",
                 ),
+                InputMode::AskPrompt => Cow::Borrowed("   \u{21b5} ask \u{00b7} esc cancel"),
+                InputMode::AskBridgePicker => {
+                    Cow::Borrowed("   j/k move \u{00b7} \u{21b5} ask and pin \u{00b7} esc cancel")
+                }
             }
         };
         let hints_span = Span::styled(hints, Style::default().fg(theme.fg_secondary));

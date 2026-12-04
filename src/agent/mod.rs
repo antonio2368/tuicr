@@ -7,10 +7,15 @@
 //!
 //! The main loop owns an [`Agent`] and calls three hooks:
 //! [`Agent::poll`] each tick, [`Agent::publish`] after each redraw and
-//! [`Agent::shutdown`] at exit. The state that the UI and a later ask need
-//! (the name, the driver) is [`AgentState`] on `App::agent`.
+//! [`Agent::shutdown`] at exit. The state that the UI and the ask need (the
+//! name, the driver, the pinned bridge, the open prompt) is [`AgentState`]
+//! on `App::agent`; the answers are `App::agent_answers` (see [`answers`]).
 
+pub mod answers;
+pub mod ask;
+pub mod bridges;
 pub mod place;
+pub mod ui;
 
 #[cfg(unix)]
 pub mod cli;
@@ -39,12 +44,30 @@ pub struct Driver {
     pub seq: u64,
 }
 
+/// The bridge that the user picked in the bridge picker (docs/AGENT_ASK.md
+/// section 5), with the number of that choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pinned {
+    pub pid: u32,
+    /// From [`AgentState::next_seq`], like [`Driver::seq`].
+    pub seq: u64,
+}
+
 /// The agent state of the app.
 #[derive(Debug, Default, Clone)]
 pub struct AgentState {
     /// The tuicr ID (`dunlin`) while this instance is registered.
     pub name: Option<String>,
     pub driver: Option<Driver>,
+    pub pinned: Option<Pinned>,
+    /// The bridge directory; `None` means the default one
+    /// ([`AgentState::bridges_dir`]). Tests set it.
+    pub bridge_dir: Option<std::path::PathBuf>,
+    /// The ask that waits for the bridge picker or the prompt.
+    pub pending_ask: Option<answers::PendingAsk>,
+    /// Set when an answer was added, removed or changed (see
+    /// `App::agent_answers_changed`).
+    pub answers_dirty: bool,
     seq: u64,
 }
 
@@ -62,6 +85,27 @@ impl AgentState {
         let seq = self.next_seq();
         self.driver = Some(Driver { pid, seq });
         changed
+    }
+
+    /// Pin the bridge of `pid` (the user picked it).
+    pub fn pin(&mut self, pid: u32) {
+        let seq = self.next_seq();
+        self.pinned = Some(Pinned { pid, seq });
+    }
+
+    /// The directory of the pi bridges.
+    pub fn bridges_dir(&self) -> Option<std::path::PathBuf> {
+        if let Some(dir) = &self.bridge_dir {
+            return Some(dir.clone());
+        }
+        #[cfg(unix)]
+        {
+            registry::bridge_dir()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 }
 
@@ -95,5 +139,7 @@ mod tests {
         assert!(pinned > second.seq);
         assert!(state.set_driver(8));
         assert!(state.driver.unwrap().seq > pinned);
+        state.pin(9);
+        assert!(state.pinned.unwrap().seq > state.driver.unwrap().seq);
     }
 }

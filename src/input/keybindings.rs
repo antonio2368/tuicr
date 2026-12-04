@@ -167,6 +167,9 @@ pub enum Action {
     /// `/` inside the theme picker — open its filter prompt.
     ThemePickerFilter,
 
+    /// `a` in visual mode — ask pi about the selection (docs/AGENT_ASK.md).
+    AskAgent,
+
     // No-op
     None,
 }
@@ -199,6 +202,8 @@ pub fn map_key_to_action_with_q_quits(
         InputMode::SubmitConfirm => map_submit_confirm_mode(key),
         InputMode::SubmitActionPicker => map_submit_action_picker_mode_with_q_quits(key, q_quits),
         InputMode::ThemePicker => map_theme_picker_mode(key),
+        InputMode::AskPrompt => map_search_mode(key),
+        InputMode::AskBridgePicker => map_ask_bridge_picker_mode(key),
     }
 }
 
@@ -601,6 +606,17 @@ fn map_theme_picker_mode(key: KeyEvent) -> Action {
     }
 }
 
+/// Key map of the ask's bridge picker (`InputMode::AskBridgePicker`).
+fn map_ask_bridge_picker_mode(key: KeyEvent) -> Action {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, KeyModifiers::NONE) => Action::ExitMode,
+        (KeyCode::Enter, KeyModifiers::NONE) => Action::SubmitInput,
+        (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => Action::CursorDown(1),
+        (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => Action::CursorUp(1),
+        _ => Action::None,
+    }
+}
+
 /// Key map used while the theme picker's `/` filter draft is open. This is a
 /// sub-state of `InputMode::ThemePicker`; `main.rs` routes here when
 /// `App::theme_picker_filtering()` is true, mirroring
@@ -629,6 +645,7 @@ fn map_visual_mode_with_q_quits(key: KeyEvent, q_quits: bool) -> Action {
         (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => Action::CursorUp(1),
         (KeyCode::Char('c'), KeyModifiers::NONE) => Action::AddRangeComment,
         (KeyCode::Char('s'), KeyModifiers::NONE) => Action::AddSuggestion,
+        (KeyCode::Char('a'), KeyModifiers::NONE) => Action::AskAgent,
         (KeyCode::Enter, KeyModifiers::NONE) => Action::AddRangeComment,
         (KeyCode::Char('y'), KeyModifiers::NONE) => Action::ExportToClipboard,
         (KeyCode::Esc, KeyModifiers::NONE) => Action::ExitMode,
@@ -921,6 +938,20 @@ mod tests {
             map_visual_mode(key(KeyCode::Char('s'))),
             Action::AddSuggestion
         );
+    }
+
+    #[test]
+    fn should_map_the_ask_keys() {
+        assert_eq!(map_visual_mode(key(KeyCode::Char('a'))), Action::AskAgent);
+        let prompt = |code| map_key_to_action(key(code), InputMode::AskPrompt, ';');
+        assert_eq!(prompt(KeyCode::Char('j')), Action::InsertChar('j'));
+        assert_eq!(prompt(KeyCode::Enter), Action::SubmitInput);
+        assert_eq!(prompt(KeyCode::Esc), Action::ExitMode);
+        let picker = |code| map_key_to_action(key(code), InputMode::AskBridgePicker, ';');
+        assert_eq!(picker(KeyCode::Char('j')), Action::CursorDown(1));
+        assert_eq!(picker(KeyCode::Char('k')), Action::CursorUp(1));
+        assert_eq!(picker(KeyCode::Enter), Action::SubmitInput);
+        assert_eq!(picker(KeyCode::Esc), Action::ExitMode);
     }
 
     #[test]

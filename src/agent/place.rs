@@ -230,6 +230,8 @@ pub fn mode_name(app: &App) -> &'static str {
         InputMode::SubmitConfirm => "submit confirm",
         InputMode::SubmitActionPicker => "submit picker",
         InputMode::ThemePicker => "theme picker",
+        InputMode::AskPrompt => "ask",
+        InputMode::AskBridgePicker => "ask picker",
     }
 }
 
@@ -591,6 +593,7 @@ fn is_modal(mode: InputMode) -> bool {
             | InputMode::Command
             | InputMode::Search
             | InputMode::Comment
+            | InputMode::AskPrompt
     )
 }
 

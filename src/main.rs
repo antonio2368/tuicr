@@ -484,6 +484,7 @@ fn main() -> anyhow::Result<()> {
         needs_redraw |= app.poll_persisted_session_changes();
         needs_redraw |= app.poll_diff_watch_changes();
         needs_redraw |= agent.poll(&mut app);
+        needs_redraw |= app.poll_ask_events();
         needs_redraw |= pr_pending;
 
         if needs_redraw {
@@ -709,6 +710,11 @@ fn main() -> anyhow::Result<()> {
                                 app.relative_line_numbers = !app.relative_line_numbers;
                                 continue;
                             }
+                            // `<leader>a` asks pi about the cursor place.
+                            crossterm::event::KeyCode::Char('a') => {
+                                app.ask_at_cursor();
+                                continue;
+                            }
                             _ => {}
                         }
                         // Otherwise fall through to normal handling
@@ -897,6 +903,7 @@ fn main() -> anyhow::Result<()> {
                         InputMode::Comment => handle_comment_action(&mut app, action),
                         InputMode::Command => handle_command_action(&mut app, action),
                         InputMode::Search => handle_search_action(&mut app, action),
+                        InputMode::AskPrompt => handler::handle_ask_prompt_action(&mut app, action),
                         InputMode::CommitSelect if app.pr_filter_editing() => {
                             handle_commit_select_action(&mut app, action)
                         }
@@ -953,6 +960,8 @@ fn dispatch_action(app: &mut App, action: Action) {
         InputMode::SubmitConfirm => handle_submit_confirm_action(app, action),
         InputMode::SubmitActionPicker => handle_submit_action_picker_action(app, action),
         InputMode::ThemePicker => handle_theme_picker_action(app, action),
+        InputMode::AskPrompt => handler::handle_ask_prompt_action(app, action),
+        InputMode::AskBridgePicker => handler::handle_ask_bridge_picker_action(app, action),
         InputMode::Normal => match app.focused_panel {
             FocusedPanel::FileList => handle_file_list_action(app, action),
             FocusedPanel::Comments => handle_comment_navigator_action(app, action),

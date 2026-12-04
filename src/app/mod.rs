@@ -610,6 +610,11 @@ pub enum InputMode {
     /// a live preview immediately; `/` opens a filter draft the same way the
     /// file tree's `i`/`e`/`/` prompts work.
     ThemePicker,
+    /// The one-line prompt of an ask to pi (`ask vega: `), like `/` search.
+    /// See `docs/AGENT_ASK.md` section 5.
+    AskPrompt,
+    /// The picker of the pi session for an ask, when the choice is not clear.
+    AskBridgePicker,
 }
 
 /// CommandCompletionState keeps one Tab-completion run anchored to the text
@@ -1514,6 +1519,8 @@ pub struct App {
     pub export: ExportConfig,
     /// Agent integration of this fork: the tuicr ID and the driver.
     pub agent: crate::agent::AgentState,
+    /// The questions to pi and their answers (in memory only).
+    pub agent_answers: Vec<crate::agent::answers::AgentAnswer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

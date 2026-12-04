@@ -568,6 +568,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled(
+                format!("  {leader}a        "),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Ask pi about the line under the cursor (also `:ask`)"),
+        ]),
+        Line::from(vec![
+            Span::styled(
                 "  i         ",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
@@ -634,6 +641,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw("Create editable suggestion for selected source lines"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  a         ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Ask pi about the selected lines"),
         ]),
         Line::from(vec![
             Span::styled(
@@ -785,6 +799,13 @@ pub fn render_help(frame: &mut Frame, app: &mut App) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw("Open the theme picker; :theme <name> applies directly"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "  :ask      ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Ask pi about the cursor line; :ask <question> sends at once"),
         ]),
         Line::from(vec![
             Span::styled(

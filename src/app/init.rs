@@ -640,6 +640,7 @@ impl App {
             path_filter: path_filter.map(|s| s.to_string()),
             export: ExportConfig::default(),
             agent: Default::default(),
+            agent_answers: Vec::new(),
         };
         // Auto-hide file list when path filter matches exactly one file
         if app.path_filter.is_some() && app.diff_files.len() == 1 {
