@@ -22,6 +22,7 @@ Workflow areas (`e2e/scenarios/<area>/<behaviour>.py`; each file's header commen
 | `gitea` | Gitea PR: pagination, votes, draft read-back, submit |
 | `bitbucket` | Bitbucket Cloud: threads, submit |
 | `azure` | Azure DevOps: URL parsing and auth-error path only |
+| `agent` | This fork's ask feature with a fake pi bridge: `:ask`, the answer boxes, `:answers` |
 
 ## Known gaps
 
